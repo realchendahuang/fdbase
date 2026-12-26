@@ -587,6 +587,25 @@ const CORE_SHELL_PLUGINS: ReadonlyArray<ShellPluginDefinition> = [
         component: BuiltinOntologyRouteView,
         renderView: (viewCtx: ShellViewRenderContext) => renderOntologyElement(viewCtx),
       });
+      ctx.registerSlot({
+        id: "ctx.ontology.graph",
+        slot: "hub.contextProvider",
+        navKey: "ontology",
+        order: 40,
+        labelKey: "nav.ontology",
+        title: "Ontology Objects & Classes",
+        titleZh: "数据本体对象/类",
+        extensionSlug: "mod-ontology",
+        extensionAliases: ["ext-ontology", "ontology"],
+        renderTier: "builtin",
+        meta: {
+          sourceKind: "ontology",
+          readonly: true,
+          maxTokens: 3000,
+          description: "Read-only Ontology object classes and entity relations",
+          descriptionZh: "只读数据本体对象类与实体关系",
+        },
+      });
     },
   },
   {
@@ -712,6 +731,24 @@ const CORE_SHELL_PLUGINS: ReadonlyArray<ShellPluginDefinition> = [
         component: BuiltinDevStudioRouteView,
         renderView: (viewCtx: ShellViewRenderContext) => renderDevStudioElement(viewCtx),
       });
+      ctx.registerSlot({
+        id: "ctx.skills.catalog",
+        slot: "hub.contextProvider",
+        navKey: "dev_studio",
+        order: 50,
+        title: "Skills Catalog",
+        titleZh: "技能目录",
+        extensionSlug: "mod-dev-studio",
+        extensionAliases: ["ext-dev-studio", "dev-studio", "skills"],
+        renderTier: "builtin",
+        meta: {
+          sourceKind: "skills",
+          readonly: true,
+          maxTokens: 2000,
+          description: "Read-only skill names, triggers, and parameter schemas",
+          descriptionZh: "只读技能名称、触发条件与入参 Schema",
+        },
+      });
     },
   },
   {
@@ -801,6 +838,23 @@ const CORE_SHELL_PLUGINS: ReadonlyArray<ShellPluginDefinition> = [
         meta: { tabKey: "channels", group: "daily" },
         render: (payload) =>
           createElement(SettingsChannelsTab, { refreshTick: payload.refreshTick }),
+      });
+      ctx.registerSlot({
+        id: "ctx.mcp.tools",
+        slot: "hub.contextProvider",
+        navKey: "settings",
+        order: 60,
+        title: "MCP Tools",
+        titleZh: "MCP 工具服务",
+        alwaysEnabled: true,
+        renderTier: "builtin",
+        meta: {
+          sourceKind: "mcp",
+          readonly: true,
+          maxTokens: 2000,
+          description: "Read-only authorized MCP tool summaries (credentials stripped)",
+          descriptionZh: "只读已授权 MCP 工具摘要（自动剥离密钥）",
+        },
       });
     },
   },

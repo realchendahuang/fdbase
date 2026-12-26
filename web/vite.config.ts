@@ -23,16 +23,39 @@ export default defineConfig(() => {
           "tone-ui-bridge": fileURLToPath(
             new URL("./src/shell/bridges/tone-ui-bridge.ts", import.meta.url),
           ),
+          "tone-ui-ai-bridge": fileURLToPath(
+            new URL("./src/shell/bridges/tone-ui-ai-bridge.ts", import.meta.url),
+          ),
         },
         output: {
           entryFileNames(chunkInfo) {
-            if (chunkInfo.name === "shell-sdk-bridge" || chunkInfo.name === "tone-ui-bridge") {
+            if (
+              chunkInfo.name === "shell-sdk-bridge" ||
+              chunkInfo.name === "tone-ui-bridge" ||
+              chunkInfo.name === "tone-ui-ai-bridge"
+            ) {
               return "assets/[name].js";
             }
             return "assets/[name]-[hash].js";
           },
           manualChunks(id) {
             if (id.includes("commonjsHelpers")) return "react-core";
+            if (
+              id.includes("/src/components/tone/ai.tsx") ||
+              id.includes("/src/components/tone/agent-graph") ||
+              id.includes("/src/components/tone/agent-plan-card") ||
+              id.includes("/src/components/tone/agent-tree") ||
+              id.includes("/src/components/tone/activity-rail") ||
+              id.includes("/src/components/tone/artifact-canvas") ||
+              id.includes("/src/components/tone/chat-thread") ||
+              id.includes("/src/components/tone/diff-viewer") ||
+              id.includes("/src/components/tone/stream-markdown") ||
+              id.includes("/src/components/tone/thread-minimap") ||
+              id.includes("/src/components/tone/tool-call-card") ||
+              id.includes("/src/components/tone/tool-trace")
+            ) {
+              return "tone-ai-primitives";
+            }
             if (!id.includes("node_modules")) return undefined;
             if (
               id.includes("@base-ui/react/toast") ||

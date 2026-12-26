@@ -56,6 +56,7 @@ function getHubSlotCopy(locale: string) {
 }
 
 export interface HubToolRendererPayload {
+  toolCallId?: string;
   toolName: string;
   status: string;
   input?: unknown;
@@ -66,15 +67,21 @@ export interface HubToolRendererPayload {
   onNavigateUri?: FdbNavigateHandler;
 }
 
-interface HubSlotErrorBoundaryProps {
+export interface HubSlotErrorBoundaryProps {
   slotKind: "hub.toolRenderer" | "hub.contextProvider";
   slotId: string;
   locale: string;
+  /** Changing resetKey clears a prior caught error for a new tool call or route. */
+  resetKey?: string | number;
+  /** Optional silent fallback (e.g. standard ToneToolCallCard) when a custom renderer throws. */
+  fallback?: ReactNode;
+  onError?: (error: Error, info: ErrorInfo) => void;
   children: ReactNode;
 }
 
 interface HubSlotErrorBoundaryState {
   hasError: boolean;
+  prevResetKey: string | number | undefined;
 }
 
 /**
@@ -85,18 +92,43 @@ export class HubSlotErrorBoundary extends Component<
   HubSlotErrorBoundaryProps,
   HubSlotErrorBoundaryState
 > {
-  override state: HubSlotErrorBoundaryState = { hasError: false };
+  override state: HubSlotErrorBoundaryState = {
+    hasError: false,
+    prevResetKey: this.props.resetKey,
+  };
 
-  static getDerivedStateFromError(): HubSlotErrorBoundaryState {
+  static getDerivedStateFromError(): Partial<HubSlotErrorBoundaryState> {
     return { hasError: true };
   }
 
-  override componentDidCatch(_error: Error, _info: ErrorInfo): void {
-    // Fault intentionally isolated to this hub plugin slot.
+  static getDerivedStateFromProps(
+    props: HubSlotErrorBoundaryProps,
+    state: HubSlotErrorBoundaryState,
+  ): Partial<HubSlotErrorBoundaryState> | null {
+    if (props.resetKey !== state.prevResetKey) {
+      return { hasError: false, prevResetKey: props.resetKey };
+    }
+    return null;
+  }
+
+  override componentDidCatch(error: Error, info: ErrorInfo): void {
+    this.props.onError?.(error, info);
   }
 
   override render(): ReactNode {
     if (this.state.hasError) {
+      if (this.props.fallback !== undefined) {
+        return (
+          <div
+            data-shell-slot={this.props.slotKind}
+            data-slot-id={this.props.slotId}
+            data-slot-error="true"
+            data-slot-fallback="true"
+          >
+            {this.props.fallback}
+          </div>
+        );
+      }
       return (
         <div
           data-shell-slot={this.props.slotKind}
@@ -138,6 +170,7 @@ function toToolOutputRecords(output: unknown): ReadonlyArray<Record<string, unkn
 }
 
 export interface HubToolRendererHostProps {
+  toolCallId?: string;
   toolName: string;
   status: string;
   input?: unknown;
@@ -146,6 +179,8 @@ export interface HubToolRendererHostProps {
   locale?: string;
   spaceSlug?: string;
   onNavigateUri?: FdbNavigateHandler;
+  /** Optional silent fallback card (e.g. standard ToneToolCallCard) if a custom renderer throws. */
+  fallbackToolCard?: ReactNode;
   /** Optional explicit slots override for isolated SSR / unit testing. */
   slots?: ReadonlyArray<ShellSlotEntry<HubToolRendererPayload>>;
 }
@@ -155,14 +190,17 @@ function HubToolRendererSlotItem({
   payload,
   spaceSlug,
   allowedEntryOrigins,
+  fallbackToolCard,
 }: {
   slot: ShellSlotEntry<HubToolRendererPayload>;
   payload: HubToolRendererPayload;
   spaceSlug: string;
   allowedEntryOrigins: ReadonlyArray<string>;
+  fallbackToolCard?: ReactNode;
 }) {
   const iframeHostsRef = useRef<WeakMap<HTMLIFrameElement, IframeRpcChannelHost>>(new WeakMap());
   const title = resolveLocalizedSlotTitle(slot, payload.isZh);
+  const resetKey = `${slot.id}:${payload.toolCallId ?? payload.toolName}:${payload.status}`;
   const datasets = useMemo(() => {
     const records = toToolOutputRecords(payload.output);
     return records ? { tool_output: records } : undefined;
@@ -170,7 +208,13 @@ function HubToolRendererSlotItem({
 
   if (typeof slot.render === "function") {
     return (
-      <HubSlotErrorBoundary slotKind="hub.toolRenderer" slotId={slot.id} locale={payload.locale}>
+      <HubSlotErrorBoundary
+        slotKind="hub.toolRenderer"
+        slotId={slot.id}
+        locale={payload.locale}
+        resetKey={resetKey}
+        fallback={fallbackToolCard}
+      >
         <div
           data-shell-slot="hub.toolRenderer"
           data-slot-id={slot.id}
@@ -187,7 +231,13 @@ function HubToolRendererSlotItem({
     const validated = validateToneIRProps(slot.meta);
     if (validated.ok && validated.doc) {
       return (
-        <HubSlotErrorBoundary slotKind="hub.toolRenderer" slotId={slot.id} locale={payload.locale}>
+        <HubSlotErrorBoundary
+          slotKind="hub.toolRenderer"
+          slotId={slot.id}
+          locale={payload.locale}
+          resetKey={resetKey}
+          fallback={fallbackToolCard}
+        >
           <div data-shell-slot="hub.toolRenderer" data-slot-id={slot.id}>
             <Suspense fallback={null}>
               <LazyL1ToneBlockView
@@ -274,6 +324,7 @@ function HubToolRendererSlotItem({
  * Returns null (zero DOM overhead) when no matching plugin renderer is registered for `toolName`.
  */
 export function HubToolRendererHost({
+  toolCallId,
   toolName,
   status,
   input,
@@ -282,6 +333,7 @@ export function HubToolRendererHost({
   locale = "en",
   spaceSlug = "default",
   onNavigateUri,
+  fallbackToolCard,
   slots,
 }: HubToolRendererHostProps) {
   const registrySlots = useVisibleShellSlots<HubToolRendererPayload>("hub.toolRenderer");
@@ -296,6 +348,7 @@ export function HubToolRendererHost({
 
   const isZh = locale.toLowerCase().startsWith("zh");
   const payload: HubToolRendererPayload = {
+    ...(toolCallId ? { toolCallId } : {}),
     toolName,
     status,
     input,
@@ -315,6 +368,7 @@ export function HubToolRendererHost({
           payload={payload}
           spaceSlug={spaceSlug}
           allowedEntryOrigins={capabilities.allowedEntryOrigins}
+          fallbackToolCard={fallbackToolCard}
         />
       ))}
     </div>

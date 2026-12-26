@@ -18,6 +18,8 @@ export interface HostSdkCompatibilityResult {
   readonly reason?: string;
 }
 
+export type TrustedEsmSignerTrust = "official" | "enterprise_fde" | "untrusted" | "revoked";
+
 export interface TrustedEsmPluginDescriptor {
   readonly pluginId: string;
   readonly version: string;
@@ -27,7 +29,10 @@ export interface TrustedEsmPluginDescriptor {
   /** Must be true (or enterpriseSigned) as attested by the server control plane after Ed25519 verification. */
   readonly officialSigned: boolean;
   readonly enterpriseSigned?: boolean;
+  /** Optional explicit server-attested Ed25519 signer trust tier. */
+  readonly signerTrust?: TrustedEsmSignerTrust;
   readonly fallbackViewId?: string;
+  readonly iframeFallbackUrl?: string;
 }
 
 export interface TrustedEsmPluginModule {
@@ -327,7 +332,17 @@ export async function loadTrustedEsmPlugin<
     };
   }
 
-  if (!descriptor.officialSigned && !descriptor.enterpriseSigned) {
+  const trustExplicitlyDenied =
+    descriptor.signerTrust !== undefined &&
+    descriptor.signerTrust !== "official" &&
+    descriptor.signerTrust !== "enterprise_fde";
+  const trustVerified =
+    !trustExplicitlyDenied &&
+    (descriptor.officialSigned ||
+      descriptor.enterpriseSigned ||
+      descriptor.signerTrust === "official" ||
+      descriptor.signerTrust === "enterprise_fde");
+  if (!trustVerified) {
     return {
       status: "fallback",
       pluginId: descriptor.pluginId,

@@ -20,7 +20,7 @@ import (
 
 const (
 	// DefaultHostSDKVersion is the current canonical FDBase shell host SDK version.
-	DefaultHostSDKVersion = "1.1.0"
+	DefaultHostSDKVersion = "1.2.0"
 
 	// SignerTrustOfficial indicates an official FDBase first-party signed Tier 1.5 plugin.
 	SignerTrustOfficial = "official"
