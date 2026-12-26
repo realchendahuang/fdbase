@@ -100,10 +100,11 @@ func (s *soakRunStore) CreateRun(_ context.Context, in runtimeagent.CreateRunInp
 	s.order = append(s.order, id)
 	for len(s.order) > s.maxKeep {
 		oldID := s.order[0]
-		s.order = s.order[1:]
-		if old, ok := s.runs[oldID]; ok && runtimeagent.IsTerminalRunStatus(old.Status) {
-			delete(s.runs, oldID)
+		if old, ok := s.runs[oldID]; ok && !runtimeagent.IsTerminalRunStatus(old.Status) {
+			break
 		}
+		s.order = s.order[1:]
+		delete(s.runs, oldID)
 	}
 	return run, nil
 }
@@ -540,6 +541,8 @@ func Test512MB50ConcurrentStreams(t *testing.T) {
 			}
 		}
 		sample()
+		progressTicker := time.NewTicker(60 * time.Second)
+		defer progressTicker.Stop()
 		for {
 			select {
 			case <-soakCtx.Done():
@@ -547,6 +550,17 @@ func Test512MB50ConcurrentStreams(t *testing.T) {
 				return
 			case <-ticker.C:
 				sample()
+			case <-progressTicker.C:
+				curRSS, src := readProcessRSSBytes()
+				var ms runtime.MemStats
+				runtime.ReadMemStats(&ms)
+				t.Logf("soak progress (rss_source=%s): cur_rss=%.1fMiB peak_rss=%.1fMiB heap_inuse=%.1fMiB runs=%d sse_frames=%d compactions=%d qjs=%d goroutines=%d",
+					src,
+					float64(curRSS)/(1024*1024),
+					float64(peakRSSBytes.Load())/(1024*1024),
+					float64(ms.HeapInuse)/(1024*1024),
+					totalRunsOK.Load(), totalSSEFrames.Load(), compactionsOK.Load(), qjsCompleted.Load(), runtime.NumGoroutine(),
+				)
 			}
 		}
 	}()

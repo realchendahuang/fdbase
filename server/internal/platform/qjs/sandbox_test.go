@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -261,5 +262,43 @@ func TestSandboxGuards_TimeoutOOMOutputLimitAndConcurrency(t *testing.T) {
 	}
 	if snap := raceAdm.Snapshot(); snap.UsedMB != 0 {
 		t.Fatalf("expected UsedMB == 0 after concurrent QJS stress, got %+v", snap)
+	}
+}
+
+// TestEvalAsync_ZeroHeapLeakAcrossRepeatedInvocations guards against the fastschema/qjs <= v0.0.6
+// wazero host-module leak (missing wazero.Runtime.Close) discovered by the 512MB 5-min soak seal.
+func TestEvalAsync_ZeroHeapLeakAcrossRepeatedInvocations(t *testing.T) {
+	ctx := context.Background()
+	if err := Warmup(ctx); err != nil {
+		t.Fatalf("Warmup: %v", err)
+	}
+	// Warm up a baseline batch so runtime caches stabilize.
+	for i := 0; i < 40; i++ {
+		if _, err := EvalAsync(ctx, `return { ok: true, n: 1 + 1 };`, EvalOptions{}); err != nil {
+			t.Fatalf("warmup iter %d: %v", i, err)
+		}
+	}
+	runtime.GC()
+	var before runtime.MemStats
+	runtime.ReadMemStats(&before)
+
+	for i := 0; i < 200; i++ {
+		if _, err := EvalAsync(ctx, `return { ok: true, n: 2 + 2 };`, EvalOptions{}); err != nil {
+			t.Fatalf("iter %d: %v", i, err)
+		}
+	}
+	runtime.GC()
+	var after runtime.MemStats
+	runtime.ReadMemStats(&after)
+
+	var growthBytes uint64
+	if after.HeapAlloc > before.HeapAlloc {
+		growthBytes = after.HeapAlloc - before.HeapAlloc
+	}
+	// Before v0.0.9 fix, 200 invocations permanently leaked > 4 MiB of compiled WASI/env host modules.
+	const maxAllowedGrowthBytes = 2 << 20 // 2 MiB generous ceiling
+	if growthBytes > maxAllowedGrowthBytes {
+		t.Fatalf("HeapAlloc grew by %d bytes across 200 EvalAsync invocations (limit %d); wazero runtime leak?",
+			growthBytes, maxAllowedGrowthBytes)
 	}
 }
