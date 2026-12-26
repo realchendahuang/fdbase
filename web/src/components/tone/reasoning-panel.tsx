@@ -2,6 +2,7 @@
 
 /* @tone-ui-primitive */
 
+import { useSharedTickClock, type SharedTickClock } from "@/components/tone/shared-tick-clock";
 import { TONE_ICON_STROKE } from "@/components/ui/icons";
 import { ToneCollapse } from "@/components/ui/presence";
 import { ToneSpinner } from "@/components/ui/spinner";
@@ -9,108 +10,147 @@ import { toneCn } from "@/lib/tone-cn";
 import { isToneZhLocale, type ToneLocale } from "@/lib/tone-format";
 import { resolveToneTransition, TONE_SPRING_SNAPPY } from "@/lib/tone-motion";
 import { useToneLocale, useToneMotionMode } from "@/lib/tone-runtime";
-import { Check, ChevronDown } from "lucide-react";
+import { ChevronDown, Sparkles } from "lucide-react";
 import { m as motion } from "motion/react";
 import * as React from "react";
 
 export interface ToneReasoningPanelProps {
-  status: "thinking" | "done";
-  title?: string;
-  durationSec?: number;
+  /** Reasoning chain text or structured paragraphs */
+  children?: React.ReactNode;
+  /** Alternative plain-text reasoning string (rendered with preserved line breaks) */
+  content?: string;
+  /** Optional structured reasoning steps (rendered with `01.` tabular indices) */
   steps?: ReadonlyArray<string>;
-  content?: React.ReactNode;
+  /** Reasoning lifecycle status */
+  status?: "thinking" | "done";
+  /** Explicit duration in seconds (e.g., `4.2`); when omitted while `thinking`, ticks automatically via SharedTickClock */
+  durationSec?: number;
+  /** Custom trigger label override */
+  label?: string;
+  /** Uncontrolled initial open state (defaults to `true` while thinking, `false` once done) */
   defaultOpen?: boolean;
+  /** Controlled open state */
   open?: boolean;
   onOpenChange?: (open: boolean) => void;
+  /** Automatically collapse the panel once `status` transitions from `"thinking"` to `"done"` (default `true`) */
+  autoCollapseOnDone?: boolean;
   locale?: ToneLocale;
+  /** Optional SharedTickClock instance override for deterministic testing. */
+  tickClock?: SharedTickClock;
   className?: string;
 }
 
 function ToneReasoningElapsedLabel({
   status,
   durationSec,
+  label,
   isZh,
+  tickClock,
 }: {
-  status: ToneReasoningPanelProps["status"];
-  durationSec: number;
+  status: "thinking" | "done";
+  durationSec?: number;
+  label?: string;
   isZh: boolean;
+  tickClock?: SharedTickClock;
 }) {
-  const [elapsed, setElapsed] = React.useState<number>(durationSec);
+  const activeTicking = status === "thinking" && durationSec === undefined;
+  const [startedAt, setStartedAt] = React.useState<number | null>(null);
+  const [frozenSec, setFrozenSec] = React.useState<number>(0);
 
-  React.useEffect(() => {
-    setElapsed(durationSec);
-  }, [durationSec, status]);
+  const nowMs = useSharedTickClock(activeTicking, tickClock);
 
-  React.useEffect(() => {
-    if (status !== "thinking") return;
-    const start = Date.now() - durationSec * 1000;
-    const timer = window.setInterval(() => {
-      setElapsed(Math.max(0.1, (Date.now() - start) / 1000));
-    }, 100);
-    return () => window.clearInterval(timer);
-  }, [status, durationSec]);
-
-  if (status === "thinking") {
-    return (
-      <>{isZh ? `深度推理中 · ${elapsed.toFixed(1)}s` : `Reasoning · ${elapsed.toFixed(1)}s`}</>
-    );
+  if (activeTicking && startedAt === null) {
+    setStartedAt(nowMs);
+  } else if (!activeTicking && startedAt !== null) {
+    setFrozenSec(Math.max(0, (nowMs - startedAt) / 1000));
+    setStartedAt(null);
   }
-  if (elapsed > 0) {
-    return <>{isZh ? `已思考 ${elapsed.toFixed(1)} 秒` : `Thought for ${elapsed.toFixed(1)}s`}</>;
-  }
-  return <>{isZh ? "思考过程" : "Thought process"}</>;
+
+  const liveSec =
+    activeTicking && startedAt !== null ? Math.max(0, (nowMs - startedAt) / 1000) : frozenSec;
+
+  const displaySec = durationSec !== undefined ? durationSec : liveSec;
+  const formattedSec =
+    displaySec >= 10 ? `${Math.round(displaySec)}s` : `${displaySec.toFixed(1)}s`;
+
+  const resolvedLabel =
+    label ??
+    (status === "thinking"
+      ? isZh
+        ? `深度推理中 · ${formattedSec}`
+        : `Thinking · ${formattedSec}`
+      : isZh
+        ? `已思考 ${formattedSec}`
+        : `Thought for ${formattedSec}`);
+
+  return (
+    <span
+      style={{ fontSize: "var(--tone-text-caption)" }}
+      className={toneCn(
+        "tone-tabular font-medium",
+        status === "thinking"
+          ? "tone-shimmer-text text-[var(--tone-ink-secondary)]"
+          : "text-[var(--tone-ink-muted)]",
+      )}
+    >
+      {resolvedLabel}
+    </span>
+  );
 }
 
+/**
+ * Collapsible AI chain-of-thought reasoning panel with global SharedTickClock timer
+ * (zero per-card `setInterval`), offscreen visibility pausing, and automatic settle-collapse.
+ */
 export function ToneReasoningPanel({
-  status,
-  title,
-  durationSec = 0,
-  steps,
+  children,
   content,
+  steps,
+  status = "done",
+  durationSec,
+  label,
   defaultOpen,
   open: controlledOpen,
   onOpenChange,
+  autoCollapseOnDone = true,
   locale: localeProp,
+  tickClock,
   className = "",
 }: ToneReasoningPanelProps) {
-  const isZh = isToneZhLocale(useToneLocale(localeProp));
+  const activeLocale = useToneLocale(localeProp);
+  const isZh = isToneZhLocale(activeLocale);
   const motionMode = useToneMotionMode();
+
   const [internalOpen, setInternalOpen] = React.useState<boolean>(
     defaultOpen ?? status === "thinking",
   );
+  const isOpen = controlledOpen ?? internalOpen;
   const prevStatusRef = React.useRef(status);
 
-  const isOpen = controlledOpen !== undefined ? controlledOpen : internalOpen;
-  const setOpen = (next: boolean) => {
-    if (controlledOpen === undefined) setInternalOpen(next);
-    onOpenChange?.(next);
-  };
+  const setOpen = React.useCallback(
+    (next: boolean) => {
+      if (controlledOpen === undefined) setInternalOpen(next);
+      onOpenChange?.(next);
+    },
+    [controlledOpen, onOpenChange],
+  );
 
   React.useEffect(() => {
-    const prev = prevStatusRef.current;
-    prevStatusRef.current = status;
-    if (controlledOpen !== undefined) return;
-    if (status === "thinking" && prev !== "thinking") {
-      setInternalOpen(true);
-    } else if (status === "done" && prev === "thinking") {
-      const t = window.setTimeout(() => setInternalOpen(false), 240);
-      return () => window.clearTimeout(t);
+    if (autoCollapseOnDone && prevStatusRef.current === "thinking" && status === "done") {
+      setOpen(false);
     }
-  }, [status, controlledOpen]);
+    prevStatusRef.current = status;
+  }, [status, autoCollapseOnDone, setOpen]);
 
-  const headerLabel =
-    title !== undefined ? (
-      title
-    ) : (
-      <ToneReasoningElapsedLabel status={status} durationSec={durationSec} isZh={isZh} />
-    );
+  const hasSteps = Boolean(steps && steps.length > 0);
+  const body = children ?? content;
 
   return (
     <div
       data-slot="tone-reasoning-panel"
       data-status={status}
       className={toneCn(
-        "rounded-[var(--tone-radius-xl)] border border-[var(--tone-border)] bg-[var(--tone-bg-surface)]",
+        "rounded-[var(--tone-radius-lg)] border border-[var(--tone-border-subtle)] bg-[var(--tone-bg-subtle)]",
         className,
       )}
     >
@@ -119,68 +159,61 @@ export function ToneReasoningPanel({
         data-slot="reasoning-trigger"
         aria-expanded={isOpen}
         onClick={() => setOpen(!isOpen)}
-        className="tone-focus tone-touch-target flex w-full cursor-pointer items-center justify-between gap-3 px-3.5 py-2.5 text-start"
+        className="tone-focus tone-touch-target flex w-full cursor-pointer items-center justify-between gap-2 rounded-[var(--tone-radius-lg)] px-3 py-2 text-left transition-colors duration-[var(--tone-dur-micro)] hover:bg-[var(--tone-bg-hover)]"
       >
-        <div className="flex min-w-0 items-center gap-2">
+        <span className="flex min-w-0 items-center gap-2">
           {status === "thinking" ? (
-            <ToneSpinner size="sm" role="presentation" aria-hidden="true" className="shrink-0" />
+            <ToneSpinner size="xs" className="shrink-0 text-[var(--tone-ink-muted)]" />
           ) : (
-            <Check
-              size={14}
+            <Sparkles
+              size={13}
               strokeWidth={TONE_ICON_STROKE}
               absoluteStrokeWidth
               className="shrink-0 text-[var(--tone-ink-muted)]"
             />
           )}
-          <span
-            style={{ fontSize: "var(--tone-text-caption)" }}
-            className={toneCn(
-              "tone-tabular truncate font-medium",
-              status === "thinking" ? "tone-shimmer-text" : "text-[var(--tone-ink-secondary)]",
-            )}
-          >
-            {headerLabel}
-          </span>
-        </div>
+          <ToneReasoningElapsedLabel
+            status={status}
+            durationSec={durationSec}
+            label={label}
+            isZh={isZh}
+            tickClock={tickClock}
+          />
+        </span>
         <motion.span
           animate={{ rotate: isOpen ? 180 : 0 }}
           transition={resolveToneTransition(TONE_SPRING_SNAPPY, motionMode)}
-          className="shrink-0 text-[var(--tone-ink-muted)]"
+          className="shrink-0 text-[var(--tone-ink-faint)]"
         >
-          <ChevronDown size={14} strokeWidth={TONE_ICON_STROKE} absoluteStrokeWidth />
+          <ChevronDown size={13} strokeWidth={TONE_ICON_STROKE} absoluteStrokeWidth />
         </motion.span>
       </button>
 
-      <ToneCollapse open={isOpen} unmountOnExit>
-        <div className="border-t border-[var(--tone-border-subtle)]">
-          <div className="tone-scrollbar max-h-[360px] overflow-y-auto px-4 py-3">
-            <div className="space-y-2 border-s-2 border-[var(--tone-border)] ps-3.5">
-              {steps && steps.length > 0 && (
-                <ol className="space-y-1.5">
-                  {steps.map((step, idx) => (
-                    <li
-                      key={idx}
-                      style={{ fontSize: "var(--tone-text-caption)" }}
-                      className="leading-relaxed text-[var(--tone-ink-muted)]"
-                    >
-                      <span className="tone-tabular me-1.5 text-[var(--tone-ink-muted)]">
-                        {String(idx + 1).padStart(2, "0")}.
-                      </span>
-                      <span>{step}</span>
-                    </li>
-                  ))}
-                </ol>
-              )}
-              {content && (
-                <div
-                  style={{ fontSize: "var(--tone-text-caption)" }}
-                  className="leading-relaxed text-[var(--tone-ink-muted)]"
-                >
-                  {content}
-                </div>
-              )}
-            </div>
-          </div>
+      <ToneCollapse open={isOpen && Boolean(body || hasSteps)} unmountOnExit>
+        <div
+          data-slot="reasoning-body"
+          style={{
+            fontSize: "var(--tone-text-caption)",
+            lineHeight: "var(--tone-leading-normal)",
+          }}
+          className="space-y-2 border-t border-[var(--tone-border-subtle)] px-3.5 py-2.5 whitespace-pre-wrap text-[var(--tone-ink-muted)]"
+        >
+          {body}
+          {hasSteps && steps && (
+            <ol className="m-0 list-none space-y-1 p-0">
+              {steps.map((step, idx) => (
+                <li key={`${idx}-${step}`} className="flex items-baseline gap-2">
+                  <span
+                    style={{ fontFamily: "var(--tone-font-mono)" }}
+                    className="tone-tabular shrink-0 text-[length:var(--tone-text-xs)] text-[var(--tone-ink-faint)]"
+                  >
+                    {String(idx + 1).padStart(2, "0")}.
+                  </span>
+                  <span>{step}</span>
+                </li>
+              ))}
+            </ol>
+          )}
         </div>
       </ToneCollapse>
     </div>
