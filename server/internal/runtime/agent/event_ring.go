@@ -161,6 +161,8 @@ func (r *RunEventRing) PublishRunEvent(ev RunEvent) int64 {
 			return r.Publish(contracts.StreamEventContextCompacted, "", ev.Payload)
 		}
 		return r.Publish(contracts.StreamEventStatus, "", encodeStatusEventPayload(ev))
+	case RunEventGuardTripped, RunEventSteerFolded:
+		return r.Publish(string(ev.Type), "", ev.Payload)
 	default:
 		if string(ev.Type) == contracts.EventContextCompacted {
 			return r.Publish(contracts.StreamEventContextCompacted, "", ev.Payload)
