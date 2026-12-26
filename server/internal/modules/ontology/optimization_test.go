@@ -443,6 +443,11 @@ func BenchmarkOntologyFormula_1kRows_AOTCompiled(b *testing.B) {
 	}
 }
 
+// BenchmarkFormula1k is the canonical ADR-0017 G-P2-03 benchmark alias for 1k-row AOT formula evaluation.
+func BenchmarkFormula1k(b *testing.B) {
+	BenchmarkOntologyFormula_1kRows_AOTCompiled(b)
+}
+
 func BenchmarkOntologyOSP_1kRows_Uncompiled(b *testing.B) {
 	rows := makeBenchRows(1000)
 	exprStr := "principal.role in ['owner', 'admin'] || (object.fld_region in principal.attrs.regions && object.fld_unit_price >= 110)"
@@ -475,6 +480,11 @@ func BenchmarkOntologyOSP_1kRows_PrincipalFolded(b *testing.B) {
 			}
 		}
 	}
+}
+
+// BenchmarkOSP1k is the canonical ADR-0017 G-P2-03 benchmark alias for 1k-row zero-alloc OSP evaluation.
+func BenchmarkOSP1k(b *testing.B) {
+	BenchmarkOntologyOSP_1kRows_PrincipalFolded(b)
 }
 
 func BenchmarkOntologyPSP_1kRows_Uncompiled(b *testing.B) {

@@ -23,6 +23,7 @@ jobs:
       mode: ${{ steps.plan.outputs.mode }}
       server: ${{ steps.plan.outputs.server }}
       e2e: ${{ steps.plan.outputs.e2e }}
+      soak: ${{ steps.plan.outputs.soak }}
       web: ${{ steps.plan.outputs.web }}
       sdk: ${{ steps.plan.outputs.sdk }}
       deploy: ${{ steps.plan.outputs.deploy }}
@@ -57,6 +58,7 @@ jobs:
             echo "mode=full" >> "${GITHUB_OUTPUT}"
             echo "server=true" >> "${GITHUB_OUTPUT}"
             echo "e2e=true" >> "${GITHUB_OUTPUT}"
+            echo "soak=true" >> "${GITHUB_OUTPUT}"
             echo "web=true" >> "${GITHUB_OUTPUT}"
             echo "sdk=true" >> "${GITHUB_OUTPUT}"
             echo "deploy=true" >> "${GITHUB_OUTPUT}"
@@ -72,15 +74,17 @@ jobs:
             echo "${changed}" | grep -qE "$1"
           }
 
-          server="false"; e2e="false"; web="false"; sdk="false"; deploy="false"
-          if has_match '^(server/|plugins/|docs/openapi\.json$|VERSION$|Makefile$|\.github/workflows/ci\.yml$)'; then server="true"; fi
+          server="false"; e2e="false"; soak="false"; web="false"; sdk="false"; deploy="false"
+          if has_match '^(server/|plugins/|docs/openapi\.json$|docs/contracts/mobile/|VERSION$|Makefile$|\.github/workflows/ci\.yml$)'; then server="true"; fi
           if has_match '^(server/tests/e2e/|server/internal/ext/fitout/|server/internal/ext/overlay/|server/cmd/)'; then e2e="true"; fi
-          if has_match '^(web/|VERSION$|\.github/workflows/ci\.yml$)'; then web="true"; fi
+          if has_match '^(server/tests/e2e/mem512_agent_stream_soak_test\.go$|server/internal/runtime/agent/|server/internal/platform/(memory|qjs)/|server/internal/api/agent/|\.github/workflows/ci\.yml$)'; then soak="true"; fi
+          if has_match '^(web/|docs/contracts/mobile/|VERSION$|\.github/workflows/ci\.yml$)'; then web="true"; fi
           if has_match '^(sdk/|server/internal/ext/wire/|server/pkg/extsdk/wireclient/|VERSION$|\.github/workflows/ci\.yml$)'; then sdk="true"; fi
           if has_match '^(deploy/|scripts/|Dockerfile$|docker-compose.*\.yml$|\.env\.example$|\.dockerignore$|VERSION$|Makefile$|\.github/workflows/)'; then deploy="true"; fi
 
           echo "server=${server}" >> "${GITHUB_OUTPUT}"
           echo "e2e=${e2e}" >> "${GITHUB_OUTPUT}"
+          echo "soak=${soak}" >> "${GITHUB_OUTPUT}"
           echo "web=${web}" >> "${GITHUB_OUTPUT}"
           echo "sdk=${sdk}" >> "${GITHUB_OUTPUT}"
           echo "deploy=${deploy}" >> "${GITHUB_OUTPUT}"
@@ -223,9 +227,19 @@ jobs:
             while IFS= read -r m; do ./server/bin/fdbase-conformance manifest "${m}"; done <<< "${manifests}"
           fi
 
+      - name: ADR-0017 Constitutional Gates (G-P2-01 Prefix Determinism & G-P2-03 Golden/Ontology)
+        working-directory: server
+        run: |
+          set -euo pipefail
+          go test -race -count=1 ./internal/ext/contracts/...
+          go test -count=1 -run TestPromptPrefixDeterminism ./internal/runtime/agent/...
+          go test -run=^$ -bench='BenchmarkFormula1k|BenchmarkOSP1k|BenchmarkScenarioSimulate' -benchtime=200ms -benchmem ./internal/modules/ontology/...
+
       - name: Compiled-binary E2E (when E2E / fitout / cmd paths touched)
         if: needs.plan.outputs.e2e == 'true'
         working-directory: server
+        env:
+          FDBASE_SOAK_DURATION: 15s
         run: go test -tags e2e -p 1 -count=1 -timeout 8m ./tests/e2e/...
 
   # Full main lane: 2 balanced -race shards (zero queue contention) + full E2E/conformance.
@@ -368,8 +382,18 @@ jobs:
             (cd plugins && go vet ./... && go test -race -count=1 ./...)
           fi
 
+      - name: ADR-0017 Constitutional Gates (G-P2-01 Prefix Determinism & G-P2-03 Golden/Ontology)
+        working-directory: server
+        run: |
+          set -euo pipefail
+          go test -race -count=1 ./internal/ext/contracts/...
+          go test -count=1 -run TestPromptPrefixDeterminism ./internal/runtime/agent/...
+          go test -run=^$ -bench='BenchmarkFormula1k|BenchmarkOSP1k|BenchmarkScenarioSimulate' -benchtime=200ms -benchmem ./internal/modules/ontology/...
+
       - name: Compiled-binary E2E suites
         working-directory: server
+        env:
+          FDBASE_SOAK_DURATION: 15s
         run: go test -tags e2e -p 1 -count=1 -timeout 10m ./tests/e2e/...
 
       - name: Build multi-arch static binaries (amd64 + arm64)
@@ -497,6 +521,9 @@ jobs:
           if (( fail != 0 )); then exit "${fail}"; fi
           pnpm exec vite build
 
+      - name: ADR-0017 Web ThreadStateLedger Golden Contracts (G-P2-03)
+        run: pnpm exec node --test src/__tests__/thread-state-ledger-golden.test.ts
+
       - name: Bundle budget (<= 200 KB gz) & Tone UI guardrails
         run: |
           set -euo pipefail
@@ -516,6 +543,54 @@ jobs:
             echo "ERROR: Forbidden transition-all utility found."; exit 1
           fi
 
+  soak-512mb:
+    name: 512MB 5-Min Agent Stream Soak Seal (G-P2-02)
+    needs: [plan]
+    if: needs.plan.outputs.soak == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: server/go.mod
+          cache: false
+
+      - name: Restore unified Go cache
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: go-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('server/go.sum', 'server/pkg/extsdk/go.sum', 'plugins/go.sum') }}-${{ github.sha }}
+          restore-keys: |
+            go-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('server/go.sum', 'server/pkg/extsdk/go.sum', 'plugins/go.sum') }}-
+            go-v3-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Build static Linux e2e soak test binary & runner image
+        run: |
+          set -euo pipefail
+          mkdir -p server/bin
+          (cd server && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go test -tags=e2e -c -o bin/e2e-soak.test ./tests/e2e)
+          ctx_dir="$(mktemp -d)"
+          trap 'rm -rf "${ctx_dir}"' EXIT
+          cp server/bin/e2e-soak.test "${ctx_dir}/e2e-soak.test"
+          cat > "${ctx_dir}/Dockerfile" <<'EOF'
+          FROM alpine:3.21
+          COPY e2e-soak.test /usr/local/bin/e2e-soak.test
+          RUN chmod +x /usr/local/bin/e2e-soak.test
+          EOF
+          docker build -t fdbase-test-runner "${ctx_dir}"
+
+      - name: Run 5-minute 512MB no-swap cgroup soak (G-P2-02)
+        run: |
+          set -euo pipefail
+          docker run --rm --memory=512m --memory-swap=512m \
+            -e GOMEMLIMIT=400MiB \
+            fdbase-test-runner \
+            /usr/local/bin/e2e-soak.test -test.v -test.timeout=10m -test.run='^Test512MB50ConcurrentStreams$'
+
   ci-gate:
     name: CI Gate
     needs:
@@ -524,6 +599,7 @@ jobs:
       - server-pr
       - server-race
       - server-e2e
+      - soak-512mb
       - web
     if: always()
     runs-on: ubuntu-latest
@@ -536,16 +612,18 @@ jobs:
           RES_SERVER_PR: ${{ needs.server-pr.result }}
           RES_SERVER_RACE: ${{ needs.server-race.result }}
           RES_SERVER_E2E: ${{ needs.server-e2e.result }}
+          RES_SOAK_512MB: ${{ needs.soak-512mb.result }}
           RES_WEB: ${{ needs.web.result }}
         run: |
           set -euo pipefail
-          echo "plan=${RES_PLAN} sdk-deploy=${RES_SDK_DEPLOY} server-pr=${RES_SERVER_PR} server-race=${RES_SERVER_RACE} server-e2e=${RES_SERVER_E2E} web=${RES_WEB}"
+          echo "plan=${RES_PLAN} sdk-deploy=${RES_SDK_DEPLOY} server-pr=${RES_SERVER_PR} server-race=${RES_SERVER_RACE} server-e2e=${RES_SERVER_E2E} soak-512mb=${RES_SOAK_512MB} web=${RES_WEB}"
           for pair in \
             "plan:${RES_PLAN}" \
             "sdk-deploy:${RES_SDK_DEPLOY}" \
             "server-pr:${RES_SERVER_PR}" \
             "server-race:${RES_SERVER_RACE}" \
             "server-e2e:${RES_SERVER_E2E}" \
+            "soak-512mb:${RES_SOAK_512MB}" \
             "web:${RES_WEB}"; do
             name="${pair%%:*}"
             res="${pair#*:}"

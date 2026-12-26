@@ -337,3 +337,8 @@ func BenchmarkScenarioOverlay_3StepChain(b *testing.B) {
 		}
 	}
 }
+
+// BenchmarkScenarioSimulate is the canonical ADR-0017 G-P2-03 benchmark alias for zero-DB-write What-If simulation.
+func BenchmarkScenarioSimulate(b *testing.B) {
+	BenchmarkScenarioOverlay_3StepChain(b)
+}

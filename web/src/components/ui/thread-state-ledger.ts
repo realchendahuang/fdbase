@@ -20,6 +20,9 @@ const OPTIMISTIC_ID_PREFIXES = [
   "tmp-",
   "tmp_",
   "local-",
+  "local_",
+  "outbox-",
+  "outbox_",
   "client-",
 ] as const;
 
@@ -560,7 +563,9 @@ export class ThreadStateLedger {
 
     for (const snapMsg of snapshot) {
       if (this.isTombstoned(snapMsg.id) || this.isPathDropped(snapMsg.id)) {
-        droppedTombstonedIds.push(snapMsg.id);
+        if (!droppedTombstonedIds.includes(snapMsg.id)) {
+          droppedTombstonedIds.push(snapMsg.id);
+        }
         continue;
       }
 
@@ -593,7 +598,9 @@ export class ThreadStateLedger {
     for (let i = 0; i < prev.length; i += 1) {
       const localMsg = prev[i];
       if (this.isTombstoned(localMsg.id) || this.isPathDropped(localMsg.id)) {
-        droppedTombstonedIds.push(localMsg.id);
+        if (!droppedTombstonedIds.includes(localMsg.id)) {
+          droppedTombstonedIds.push(localMsg.id);
+        }
         continue;
       }
 
