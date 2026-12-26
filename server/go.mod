@@ -15,7 +15,7 @@ require (
 	github.com/expr-lang/expr v1.18.2
 	github.com/fastschema/qjs v0.0.9
 	github.com/fdbase/fdbase/server/pkg/extsdk v0.8.0
-	github.com/go-chi/chi/v5 v5.2.3
+	github.com/go-chi/chi/v5 v5.4.0
 	github.com/google/uuid v1.6.0
 	github.com/jackc/pgx/v5 v5.7.6
 	github.com/modelcontextprotocol/go-sdk v1.9.1
