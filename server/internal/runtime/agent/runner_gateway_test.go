@@ -140,15 +140,22 @@ func TestGatewayRunner_MultiStepToolsAndContextInjection(t *testing.T) {
 		t.Fatalf("expected 2 LLM turns, got %d", len(chatClient.requests))
 	}
 
-	// Verify system prompt injected Project Context Pack, Skill, WorkspaceSummary, and non-duplicated history.
+	// Verify ADR-0017 PR-06 4-layer prompt: Layer A system prompt stays static while
+	// Project Context Pack, Skill, and non-duplicated history live in Layer C/D messages.
 	firstMsgs := chatClient.requests[0].Messages
 	if len(firstMsgs) != 4 { // system + 2 prior history + 1 current user
 		t.Fatalf("expected 4 initial messages (system + 2 history + user), got %d: %+v", len(firstMsgs), firstMsgs)
 	}
 	sysMsg := firstMsgs[0].Content
-	for _, want := range []string{"Project Apollo", "Sales Ops", "Always cite pricing docs.", "Space: org-all"} {
-		if !strings.Contains(sysMsg, want) {
-			t.Fatalf("system prompt missing %q:\n%s", want, sysMsg)
+	for _, forbidden := range []string{"Project Apollo", "Sales Ops", "Always cite pricing docs.", "Space: org-all"} {
+		if strings.Contains(sysMsg, forbidden) {
+			t.Fatalf("static Layer A system prompt must not contain dynamic %q:\n%s", forbidden, sysMsg)
+		}
+	}
+	userMsg := firstMsgs[len(firstMsgs)-1].Content
+	for _, want := range []string{"Project Apollo", "Sales Ops", "Always cite pricing docs."} {
+		if !strings.Contains(userMsg, want) {
+			t.Fatalf("current user TurnContextEnvelope missing %q:\n%s", want, userMsg)
 		}
 	}
 

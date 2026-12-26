@@ -73,6 +73,21 @@ type TurnSession struct {
 	DisableThinking   bool
 	runawayNudged     bool
 
+	// ADR-0017 PR-06: 4-Layer Prompt Cache, Monotonic ActiveToolSet, Anchored Compaction & ThinkingBindingLedger
+	StaticSystemPrompt string
+	SystemPromptHash16 string
+	ActiveTools        *ActiveToolSet
+	TurnEnvelope       TurnContextEnvelope
+	CachePlan          CacheBreakpointPlan
+	CompactionState    CompactionState
+	CompactionGuard    *CompactionExitGuard
+	ThinkingByMsg      [][]ThinkingBlock
+	SignatureRetried   bool
+	SteeredOut         bool
+	windowBudget       int
+	activeProviderSlug string
+	activeModel        string
+
 	trackedTools []gatewayTrackedToolCall
 	citations    []CitationRef
 	finalText    strings.Builder
@@ -123,6 +138,11 @@ func (s *TurnSession) drainAndFoldSteers() int {
 			Role:    "user",
 			Content: text,
 		})
+		s.ThinkingByMsg = append(s.ThinkingByMsg, nil)
+		s.CompactionState.OnNewUserMessage()
+		if st.Mode == "interrupt" {
+			s.SteeredOut = true
+		}
 		s.emit(RunEvent{
 			Type: RunEventSteerFolded,
 			Payload: FormatJSON(map[string]any{
@@ -135,16 +155,95 @@ func (s *TurnSession) drainAndFoldSteers() int {
 	return len(steers)
 }
 
+func (s *TurnSession) syncThinkingSlice() {
+	if len(s.ThinkingByMsg) < len(s.messages) {
+		pad := make([][]ThinkingBlock, len(s.messages)-len(s.ThinkingByMsg))
+		s.ThinkingByMsg = append(s.ThinkingByMsg, pad...)
+	} else if len(s.ThinkingByMsg) > len(s.messages) {
+		s.ThinkingByMsg = s.ThinkingByMsg[:len(s.messages)]
+	}
+}
+
+func (s *TurnSession) thinkingBindingContext() ThinkingBindingContext {
+	prov := s.activeProviderSlug
+	model := s.activeModel
+	if model == "" {
+		model = s.req.ModelAlias
+	}
+	return NewThinkingBindingContext(s.StaticSystemPrompt, prov, model, s.CompactionState.CompactionEpoch)
+}
+
+func (r *GatewayRunner) maybeCompactMidTurn(ctx context.Context, sess *TurnSession, step int) {
+	if !ShouldAutoCompact(sess.req.Conversation.Policy, sess.req.AgentPolicy) {
+		return
+	}
+	if sess.CompactionGuard != nil && !sess.CompactionGuard.AcquireLock() {
+		return
+	}
+	res, err := RunAnchoredCompaction(ctx, AnchoredCompactionRequest{
+		OrgID:           sess.req.OrgID,
+		SpaceID:         sess.req.SpaceID,
+		UserID:          sess.req.Actor.UserID,
+		ConversationID:  sess.req.Conversation.ID,
+		RunID:           sess.req.Run.ID,
+		ModelAlias:      sess.req.ModelAlias,
+		Step:            step,
+		WindowBudget:    sess.windowBudget,
+		Messages:        sess.messages,
+		ExistingSummary: sess.compactedSummary,
+		State:           &sess.CompactionState,
+		Client:          r.cfg.Client,
+		BlobStore:       r.cfg.BlobStore,
+		Admission:       r.cfg.Admission,
+	})
+	if err != nil {
+		return
+	}
+	if res.Compacted || res.ClearedOutputsOnly {
+		sess.messages = res.Messages
+		// Compaction replaces historical prefix; align thinking blocks slice length cleanly.
+		sess.ThinkingByMsg = make([][]ThinkingBlock, len(sess.messages))
+		if res.Compacted {
+			sess.compactedSummary = res.SummaryText
+			sess.manifest.Compacted = true
+			sess.manifest.CompactedMessages += res.CompactedCount
+			sess.manifest.SummaryInjected = true
+			sess.manifest.EstimatedTokens = res.TokensAfter
+			sess.manifestRaw = FormatJSON(sess.manifest)
+			if sess.CompactionGuard != nil {
+				sess.CompactionGuard.StageCompaction(sess.CompactionState)
+			}
+			sess.emit(RunEvent{
+				Type: RunEventType(EventContextCompacted),
+				Payload: FormatJSON(map[string]any{
+					"compacted_messages": res.CompactedCount,
+					"estimated_tokens":   res.TokensAfter,
+					"budget_tokens":      sess.windowBudget,
+					"compaction_epoch":   sess.CompactionState.CompactionEpoch,
+					"archive_uri":        res.Archive.URI,
+				}),
+			})
+		}
+	}
+}
+
 // runWithRecoveryShell orchestrates the 5-stage pipeline:
 //
 //	prepareTurn -> prepareTurnRequest -> streamTurn -> finalizeTurn / finalizeTurnError
 //
-// wrapped with bounded L1/L2 watchdog recovery (at most 1 retry) and 1-shot runaway tool input nudge.
+// wrapped with bounded L1/L2 watchdog recovery (at most 1 retry), Defense 3 HTTP 400
+// thinking-signature coordinate self-heal (at most 1 retry in same RunID), 1-shot runaway
+// tool input nudge, and 5-exit-path defer compaction flush/unlock.
 func (r *GatewayRunner) runWithRecoveryShell(ctx context.Context, req RunRequest, emit func(RunEvent)) (RunResult, error) {
 	sess, fallbackRes, handled, err := r.prepareTurn(ctx, req, emit)
 	if handled || err != nil {
 		return fallbackRes, err
 	}
+	defer func() {
+		if sess != nil && sess.CompactionGuard != nil {
+			_, _ = sess.CompactionGuard.FlushAndUnlock(ctx)
+		}
+	}()
 
 	for turn := 0; turn <= sess.maxTurns; turn++ {
 		if err := ctx.Err(); err != nil {
@@ -154,16 +253,42 @@ func (r *GatewayRunner) runWithRecoveryShell(ctx context.Context, req RunRequest
 		// Fold any queued user steers before preparing the next LLM step.
 		sess.drainAndFoldSteers()
 
-		chatReq := r.prepareTurnRequest(sess, turn)
+		// Step-boundary anchored compaction check (anti-oscillation guarded).
+		if turn > 0 {
+			r.maybeCompactMidTurn(ctx, sess, turn)
+		}
 
-		var outcome StepOutcome
-		for attempt := 0; attempt < 2; attempt++ {
+		chatReq := r.prepareTurnRequest(sess, turn)
+		estStepPromptTokens := EstimateMessagesTokens(chatReq.Messages)
+
+		var (
+			outcome         StepOutcome
+			watchdogRetried bool
+		)
+		for attempt := 0; attempt < 3; attempt++ {
 			outcome = r.streamTurn(ctx, sess, turn, chatReq)
 			if outcome.err == nil || outcome.thinkingLooped || outcome.runawayTripped {
 				break
 			}
+			// Defense 3 (ThinkingBindingLedger): surgical HTTP 400 coordinate self-heal, max 1 retry in same RunID.
+			if !sess.SignatureRetried && IsThinkingSignatureError(outcome.err) && ctx.Err() == nil {
+				rec := r.cfg.ThinkingLedger.HandleSignatureRejection(outcome.err, sess.messages, sess.ThinkingByMsg)
+				if rec.Recovered {
+					sess.SignatureRetried = true
+					sess.messages = rec.Messages
+					sess.ThinkingByMsg = rec.ThinkingByMsg
+					if rec.DisableThinking {
+						sess.DisableThinking = true
+					}
+					sess.watchdog.ResetForStep()
+					chatReq = r.prepareTurnRequest(sess, turn)
+					estStepPromptTokens = EstimateMessagesTokens(chatReq.Messages)
+					continue
+				}
+			}
 			// Bounded 1x retry only for L1/L2 watchdog transport timeouts, never for guard aborts.
-			if attempt == 0 && IsRetryableStreamError(outcome.err) && ctx.Err() == nil {
+			if !watchdogRetried && IsRetryableStreamError(outcome.err) && ctx.Err() == nil {
+				watchdogRetried = true
 				sess.watchdog.ResetForStep()
 				continue
 			}
@@ -179,6 +304,7 @@ func (r *GatewayRunner) runWithRecoveryShell(ctx context.Context, req RunRequest
 					Role:    "user",
 					Content: nudge,
 				})
+				sess.ThinkingByMsg = append(sess.ThinkingByMsg, nil)
 				continue
 			}
 			sess.emitGuardTripped("runaway_tool_input", ErrRunawayToolInput.Error(), map[string]any{
@@ -204,9 +330,22 @@ func (r *GatewayRunner) runWithRecoveryShell(ctx context.Context, req RunRequest
 			return r.finalizeTurnError(ctx, sess, outcome.err)
 		}
 
+		// Calibrate wireToEstimateRatio when upstream reports real PromptTokens on >= 8,000 est tokens.
+		sess.CompactionState.WireToEstimateRatio = CalibrateWireToEstimateRatio(
+			sess.CompactionState.WireToEstimateRatio,
+			estStepPromptTokens,
+			outcome.resp.Usage.PromptTokens,
+		)
+		if outcome.resp.Usage.ProviderSlug != "" {
+			sess.activeProviderSlug = outcome.resp.Usage.ProviderSlug
+		}
+		if outcome.resp.Usage.Model != "" {
+			sess.activeModel = outcome.resp.Usage.Model
+		}
+
 		r.accumulateStepUsageAndText(sess, outcome)
 
-		if len(outcome.resp.ToolCalls) == 0 || (r.cfg.Tools == nil && sess.subMgr == nil && !sess.isSubagentRun) || turn == sess.maxTurns {
+		if len(outcome.resp.ToolCalls) == 0 || (r.cfg.Tools == nil && r.cfg.BlobStore == nil && sess.subMgr == nil && !sess.isSubagentRun) || turn == sess.maxTurns {
 			break
 		}
 
@@ -221,6 +360,7 @@ func (r *GatewayRunner) runWithRecoveryShell(ctx context.Context, req RunRequest
 			ReasoningContent: outcome.resp.ReasoningContent,
 			ToolCalls:        outcome.resp.ToolCalls,
 		})
+		sess.ThinkingByMsg = append(sess.ThinkingByMsg, nil)
 
 		if toolAbortErr := r.executeStepTools(ctx, sess, turn, outcome.resp.ToolCalls); toolAbortErr != nil {
 			return r.finalizeTurnError(ctx, sess, toolAbortErr)
@@ -281,6 +421,19 @@ func (r *GatewayRunner) prepareTurn(ctx context.Context, req RunRequest, emit fu
 		}
 		toolDefs = stripped
 	}
+	if r.cfg.BlobStore != nil {
+		hasArchiveTool := false
+		for _, td := range toolDefs {
+			if td.Name == ToolNameReadCompactionArchive {
+				hasArchiveTool = true
+				break
+			}
+		}
+		if !hasArchiveTool {
+			candidate := filterToolsForRun([]ToolDef{ReadCompactionArchiveToolDef()}, req.Mode, req.AgentPolicy)
+			toolDefs = append(toolDefs, candidate...)
+		}
+	}
 	allowedToolSet := make(map[string]struct{}, len(toolDefs))
 	for _, td := range toolDefs {
 		allowedToolSet[td.Name] = struct{}{}
@@ -291,9 +444,17 @@ func (r *GatewayRunner) prepareTurn(ctx context.Context, req RunRequest, emit fu
 		return nil, res, true, err
 	}
 
-	messages, manifest, compactedSummary := r.buildInitialMessagesWithBudget(req, pctx, toolDefs)
+	built := r.buildFourLayerPrompt(req, pctx, toolDefs, ActiveToolSetOptions{})
+	messages := built.Messages
+	manifest := built.Manifest
+	compactedSummary := built.CompactedSummary
+	compState := NewCompactionState()
+	compState.CompactionEpoch = built.CompactionEpoch
+	compState.SummaryText = compactedSummary
+	compGuard := NewCompactionExitGuard(r.cfg.CompactionLocks, r.cfg.Store, req.Conversation.ID, req.Run.ID, req.UserMessage.Seq)
 	if manifest.Compacted && compactedSummary != "" {
-		r.persistSummaryIfStandalone(ctx, req.Conversation.ID, compactedSummary)
+		compGuard.AcquireLock()
+		compGuard.StageCompaction(compState)
 		emit(RunEvent{
 			Type: RunEventType(EventContextCompacted),
 			Payload: FormatJSON(map[string]any{
@@ -328,53 +489,81 @@ func (r *GatewayRunner) prepareTurn(ctx context.Context, req RunRequest, emit fu
 	guardsDisabled := areAgentGuardsDisabled(r.cfg.GuardsDisabled)
 
 	sess := &TurnSession{
-		req:               req,
-		emit:              emit,
-		sessionDir:        sessionDir,
-		pctx:              pctx,
-		toolDefs:          toolDefs,
-		allowedToolSet:    allowedToolSet,
-		gwTools:           toGatewayToolDefs(toolDefs),
-		subMgr:            subMgr,
-		isSubagentRun:     isSubagentRun,
-		messages:          messages,
-		manifest:          manifest,
-		manifestRaw:       manifestRaw,
-		compactedSummary:  compactedSummary,
-		approvalMode:      resolveApprovalMode(req.AgentPolicy),
-		hitlApprover:      resolveHITLApproval(ctx, req, nil),
-		ctrl:              ActiveRunControllerFromContext(ctx),
-		watchdog:          NewInactivityWatchdog(wdCfg),
-		ThinkingGuard:     newThinkingLoopGuardValue(guardsDisabled),
-		RepeatToolGuard:   newRepeatedToolCallGuardValue(guardsDisabled),
-		RunawayInputGuard: newRunawayToolInputGuardValue(guardsDisabled),
-		guardsDisabled:    guardsDisabled,
-		maxTurns:          maxTurns,
+		req:                req,
+		emit:               emit,
+		sessionDir:         sessionDir,
+		pctx:               pctx,
+		toolDefs:           toolDefs,
+		allowedToolSet:     allowedToolSet,
+		gwTools:            built.ToolSet.GatewayToolDefs(),
+		subMgr:             subMgr,
+		isSubagentRun:      isSubagentRun,
+		messages:           messages,
+		manifest:           manifest,
+		manifestRaw:        manifestRaw,
+		compactedSummary:   compactedSummary,
+		approvalMode:       resolveApprovalMode(req.AgentPolicy),
+		hitlApprover:       resolveHITLApproval(ctx, req, nil),
+		ctrl:               ActiveRunControllerFromContext(ctx),
+		watchdog:           NewInactivityWatchdog(wdCfg),
+		ThinkingGuard:      newThinkingLoopGuardValue(guardsDisabled),
+		RepeatToolGuard:    newRepeatedToolCallGuardValue(guardsDisabled),
+		RunawayInputGuard:  newRunawayToolInputGuardValue(guardsDisabled),
+		guardsDisabled:     guardsDisabled,
+		StaticSystemPrompt: built.StaticSystemPrompt,
+		SystemPromptHash16: built.SystemPromptHash16,
+		ActiveTools:        built.ToolSet,
+		TurnEnvelope:       built.TurnEnvelope,
+		CachePlan:          built.CachePlan,
+		CompactionState:    compState,
+		CompactionGuard:    compGuard,
+		ThinkingByMsg:      make([][]ThinkingBlock, len(messages)),
+		windowBudget:       ResolveContextBudgetTokens(req.Conversation.Policy, req.AgentPolicy),
+		maxTurns:           maxTurns,
 	}
 	return sess, RunResult{}, false, nil
 }
 
-// Stage 2: prepareTurnRequest assembles the gateway.ChatRequest for a single step.
+// Stage 2: prepareTurnRequest assembles the gateway.ChatRequest for a single step with
+// 3-breakpoint Prompt Cache hints and ThinkingBindingLedger Defenses 1 & 2.
 func (r *GatewayRunner) prepareTurnRequest(sess *TurnSession, turn int) gateway.ChatRequest {
 	turnTools := sess.gwTools
+	if sess.ActiveTools != nil {
+		turnTools = sess.ActiveTools.GatewayToolDefs()
+		sess.gwTools = turnTools
+	}
 	if turn == sess.maxTurns {
 		// Final safeguard turn: disable tools so the model produces a definitive synthesis.
 		turnTools = nil
 	}
+	sess.syncThinkingSlice()
+	sess.CachePlan = ComputeCacheBreakpoints(sess.messages, len(turnTools))
+
+	sendMsgs := sess.messages
+	disableThinking := sess.DisableThinking
+	if r.cfg.ThinkingLedger != nil {
+		san := r.cfg.ThinkingLedger.SanitizeForSend(sess.messages, sess.ThinkingByMsg, sess.thinkingBindingContext())
+		sendMsgs = san.Messages
+		if san.DisableThinking {
+			disableThinking = true
+		}
+	}
+
 	return gateway.ChatRequest{
-		OrgID:           sess.req.OrgID,
-		SpaceID:         sess.req.SpaceID,
-		UserID:          sess.req.Actor.UserID,
-		ConversationID:  sess.req.Conversation.ID,
-		RunID:           sess.req.Run.ID,
-		ModelAlias:      sess.req.ModelAlias,
-		Messages:        sess.messages,
-		Tools:           turnTools,
-		Temperature:     sess.req.Temperature,
-		ReasoningEffort: sess.req.ReasoningEffort,
-		DisableThinking: sess.DisableThinking,
-		Source:          "gateway_runner",
-		Stream:          true,
+		OrgID:            sess.req.OrgID,
+		SpaceID:          sess.req.SpaceID,
+		UserID:           sess.req.Actor.UserID,
+		ConversationID:   sess.req.Conversation.ID,
+		RunID:            sess.req.Run.ID,
+		ModelAlias:       sess.req.ModelAlias,
+		Messages:         sendMsgs,
+		Tools:            turnTools,
+		Temperature:      sess.req.Temperature,
+		ReasoningEffort:  sess.req.ReasoningEffort,
+		DisableThinking:  disableThinking,
+		CacheBreakpoints: sess.CachePlan.MessageIndices,
+		Source:           "gateway_runner",
+		Stream:           true,
 	}
 }
 
@@ -509,8 +698,9 @@ func (r *GatewayRunner) executeStepTools(ctx context.Context, sess *TurnSession,
 		}
 		argsRaw := normalizeJSONArgs(tc.Function.Arguments)
 		_, allowed := sess.allowedToolSet[tc.Function.Name]
+		isDeferred := sess.ActiveTools != nil && sess.ActiveTools.IsDeferred(tc.Function.Name)
 		needsHITL := requiresHITLApproval(sess.approvalMode, tc.Function.Name) && sess.hitlApprover != nil
-		canPar := len(toolCalls) > 1 && allowed && !needsHITL && isParallelReadOnlyTool(tc.Function.Name)
+		canPar := len(toolCalls) > 1 && allowed && !isDeferred && !needsHITL && isParallelReadOnlyTool(tc.Function.Name)
 		preparedCalls[idx] = preparedCall{
 			idx:     idx,
 			tc:      tc,
@@ -581,6 +771,10 @@ func (r *GatewayRunner) executeStepTools(ctx context.Context, sess *TurnSession,
 		if isErr {
 			status = "error"
 		}
+		// Step 1 symmetric >32 KiB CAS spill BEFORE entering RunEventRing and PG17/LLM context.
+		spill := SpillLargeToolOutput(ctx, r.cfg.BlobStore, sess.req.OrgID, pc.tc.Function.Name, pc.callID, toolOutput)
+		boundedOutput := spill.Content
+
 		tracked := gatewayTrackedToolCall{
 			ToolCallID: pc.callID,
 			ToolName:   pc.tc.Function.Name,
@@ -588,24 +782,29 @@ func (r *GatewayRunner) executeStepTools(ctx context.Context, sess *TurnSession,
 			Status:     status,
 			IsError:    isErr,
 			DurationMs: elapsed,
-			Summary:    truncateRunes(singleLine(toolOutput), 180),
+			Summary:    truncateRunes(singleLine(boundedOutput), 180),
 		}
 		sess.trackedTools = append(sess.trackedTools, tracked)
 
+		toolEndPayload := map[string]any{
+			"status":      status,
+			"is_error":    isErr,
+			"duration_ms": elapsed,
+			"summary":     tracked.Summary,
+		}
+		if spill.Spilled {
+			toolEndPayload["cas_ref"] = spill.CASRef
+			toolEndPayload["original_bytes"] = spill.OriginalBytes
+		}
 		sess.emit(RunEvent{
 			Type:       RunEventToolEnd,
 			ToolCallID: pc.callID,
 			ToolName:   pc.tc.Function.Name,
-			Payload: FormatJSON(map[string]any{
-				"status":      status,
-				"is_error":    isErr,
-				"duration_ms": elapsed,
-				"summary":     tracked.Summary,
-			}),
+			Payload:    FormatJSON(toolEndPayload),
 		})
 
-		contentForLLM := truncateBytes(toolOutput, maxToolResultBytes)
-		action, nudge := sess.RepeatToolGuard.Record(pc.tc.Function.Name, string(pc.argsRaw), isErr, toolOutput)
+		contentForLLM := boundedOutput
+		action, nudge := sess.RepeatToolGuard.Record(pc.tc.Function.Name, string(pc.argsRaw), isErr, boundedOutput)
 		switch action {
 		case RepeatActionNudge:
 			contentForLLM += "\n\n" + nudge
@@ -616,6 +815,7 @@ func (r *GatewayRunner) executeStepTools(ctx context.Context, sess *TurnSession,
 				Name:       pc.tc.Function.Name,
 				Content:    contentForLLM,
 			})
+			sess.ThinkingByMsg = append(sess.ThinkingByMsg, nil)
 			sess.emitGuardTripped("repeated_tool_call", ErrRepeatedToolCallAbort.Error(), map[string]any{
 				"tool_name": pc.tc.Function.Name,
 			})
@@ -628,7 +828,29 @@ func (r *GatewayRunner) executeStepTools(ctx context.Context, sess *TurnSession,
 			Name:       pc.tc.Function.Name,
 			Content:    contentForLLM,
 		})
+		sess.ThinkingByMsg = append(sess.ThinkingByMsg, nil)
 		return nil
+	}
+
+	executeTool := func(toolCtx context.Context, inv ToolInvocation) (ToolResult, error) {
+		if inv.ToolName == ToolNameReadCompactionArchive && r.cfg.BlobStore != nil {
+			return ExecuteReadCompactionArchive(toolCtx, r.cfg.BlobStore, inv.OrgID, inv.Arguments)
+		}
+		if inv.ToolName == ToolNameToolSearch && sess.ActiveTools != nil && r.cfg.Tools == nil {
+			var qArgs struct {
+				Query string `json:"query"`
+				Limit int    `json:"limit"`
+			}
+			_ = json.Unmarshal(inv.Arguments, &qArgs)
+			matches := sess.ActiveTools.SearchDeferred(qArgs.Query, qArgs.Limit)
+			sess.gwTools = sess.ActiveTools.GatewayToolDefs()
+			sess.TurnEnvelope.LoadedTools = sess.ActiveTools.LoadedToolNames()
+			return ToolResult{
+				Content: string(FormatJSON(matches)),
+				Data:    FormatJSON(matches),
+			}, nil
+		}
+		return r.safeExecuteTool(toolCtx, inv)
 	}
 
 	for i := 0; i < len(preparedCalls); {
@@ -676,7 +898,7 @@ func (r *GatewayRunner) executeStepTools(ctx context.Context, sess *TurnSession,
 						}
 						startTool := time.Now()
 						toolCtx, tw := StartToolWatchdog(ctx, effectiveToolTimeout(call.tc.Function.Name), 0)
-						tRes, tErr := r.safeExecuteTool(toolCtx, buildInvocation(call))
+						tRes, tErr := executeTool(toolCtx, buildInvocation(call))
 						if tErr != nil {
 							if cause := context.Cause(toolCtx); errors.Is(cause, ErrToolExecutionTimeout) {
 								tErr = ErrToolExecutionTimeout
@@ -709,6 +931,44 @@ func (r *GatewayRunner) executeStepTools(ctx context.Context, sess *TurnSession,
 		tc := pc.tc
 		callID := pc.callID
 		argsRaw := pc.argsRaw
+
+		// Deferred tool bare-call self-healing (ADR-0017 PR-06 §4.2):
+		// Promote tool + companion group monotonically, emit Hidden:true virtual frames to
+		// RunEventRing (zero UI error flash), and return exact full-schema self-heal tool message.
+		if sess.ActiveTools != nil && sess.ActiveTools.IsDeferred(tc.Function.Name) {
+			if _, primary, ok := sess.ActiveTools.Promote(tc.Function.Name); ok {
+				sess.gwTools = sess.ActiveTools.GatewayToolDefs()
+				sess.TurnEnvelope.LoadedTools = sess.ActiveTools.LoadedToolNames()
+				sess.emit(RunEvent{
+					Type:       RunEventToolStart,
+					ToolCallID: callID,
+					ToolName:   tc.Function.Name,
+					Hidden:     true,
+					Payload:    argsRaw,
+				})
+				healMsg := BuildDeferredSelfHealMessage(primary)
+				sess.emit(RunEvent{
+					Type:       RunEventToolEnd,
+					ToolCallID: callID,
+					ToolName:   tc.Function.Name,
+					Hidden:     true,
+					Payload: FormatJSON(map[string]any{
+						"status":             "activated",
+						"is_error":           false,
+						"deferred_self_heal": true,
+					}),
+				})
+				sess.messages = append(sess.messages, gateway.ChatMessage{
+					Role:       "tool",
+					ToolCallID: callID,
+					Name:       tc.Function.Name,
+					Content:    healMsg,
+				})
+				sess.ThinkingByMsg = append(sess.ThinkingByMsg, nil)
+				i++
+				continue
+			}
+		}
 
 		sess.emit(RunEvent{
 			Type:       RunEventToolStart,
@@ -774,7 +1034,7 @@ func (r *GatewayRunner) executeStepTools(ctx context.Context, sess *TurnSession,
 				}
 			} else {
 				toolCtx, tw := StartToolWatchdog(ctx, effectiveToolTimeout(tc.Function.Name), 0)
-				tRes, tErr = r.safeExecuteTool(toolCtx, buildInvocation(pc))
+				tRes, tErr = executeTool(toolCtx, buildInvocation(pc))
 				if tErr != nil {
 					if cause := context.Cause(toolCtx); errors.Is(cause, ErrToolExecutionTimeout) {
 						tErr = ErrToolExecutionTimeout
@@ -790,11 +1050,11 @@ func (r *GatewayRunner) executeStepTools(ctx context.Context, sess *TurnSession,
 				tRes, tErr = func() (ToolResult, error) {
 					sess.watchdog.EnterUserWait()
 					defer sess.watchdog.ExitUserWait()
-					return r.safeExecuteTool(ctx, buildInvocation(pc))
+					return executeTool(ctx, buildInvocation(pc))
 				}()
 			} else {
 				toolCtx, tw := StartToolWatchdog(ctx, effectiveToolTimeout(tc.Function.Name), 0)
-				tRes, tErr = r.safeExecuteTool(toolCtx, buildInvocation(pc))
+				tRes, tErr = executeTool(toolCtx, buildInvocation(pc))
 				if tErr != nil {
 					if cause := context.Cause(toolCtx); errors.Is(cause, ErrToolExecutionTimeout) {
 						tErr = ErrToolExecutionTimeout
@@ -814,6 +1074,9 @@ func (r *GatewayRunner) executeStepTools(ctx context.Context, sess *TurnSession,
 
 // Stage 4: finalizeTurn builds the final RunResult, summary, citations, and usage metadata.
 func (r *GatewayRunner) finalizeTurn(ctx context.Context, sess *TurnSession) (RunResult, error) {
+	if sess.CompactionGuard != nil {
+		sess.CompactionGuard.MarkExitPath(CompactionExitCompleted)
+	}
 	finalMD := strings.TrimSpace(sess.finalText.String())
 	if finalMD == "" {
 		finalMD = "已完成处理。"
@@ -826,10 +1089,26 @@ func (r *GatewayRunner) finalizeTurn(ctx context.Context, sess *TurnSession) (Ru
 		baseSummary = sess.req.Conversation.SummaryText
 	}
 	summaryText := BuildDeterministicSummary(baseSummary, sess.req.UserMessage.ContentMD, finalMD)
-	r.persistSummaryIfStandalone(ctx, sess.req.Conversation.ID, summaryText)
+	if sess.CompactionGuard != nil {
+		flushed, _ := sess.CompactionGuard.FlushAndUnlock(ctx)
+		if !flushed {
+			r.persistSummaryIfStandalone(ctx, sess.req.Conversation.ID, summaryText)
+		}
+	} else {
+		r.persistSummaryIfStandalone(ctx, sess.req.Conversation.ID, summaryText)
+	}
+
+	var loadedTools []string
+	if sess.ActiveTools != nil {
+		loadedTools = sess.ActiveTools.LoadedToolNames()
+		sess.TurnEnvelope.LoadedTools = loadedTools
+	}
 
 	contentMeta := map[string]any{
 		"context_manifest": sess.manifest,
+	}
+	if !sess.TurnEnvelope.IsEmpty() {
+		contentMeta["turn_context"] = sess.TurnEnvelope
 	}
 	if finalThinking := strings.TrimSpace(sess.thinkingText.String()); finalThinking != "" {
 		contentMeta["thinking"] = finalThinking
@@ -842,7 +1121,7 @@ func (r *GatewayRunner) finalizeTurn(ctx context.Context, sess *TurnSession) (Ru
 	return RunResult{
 		ContentMD:       finalMD,
 		ContentJSON:     contentJSON,
-		ToolMeta:        encodeToolMeta(sess.trackedTools),
+		ToolMeta:        encodeToolMetaWithLoadedTools(sess.trackedTools, loadedTools),
 		Citations:       encodeCitations(mergedCitations),
 		TokenUsage:      FormatJSON(sess.totalUsage),
 		SessionDir:      sess.sessionDir,
@@ -851,11 +1130,19 @@ func (r *GatewayRunner) finalizeTurn(ctx context.Context, sess *TurnSession) (Ru
 	}, nil
 }
 
-// Stage 5: finalizeTurnError preserves partial output, tool metadata, and usage on error/abort.
+// Stage 5: finalizeTurnError preserves partial output, tool metadata, and usage on error/abort
+// while marking the exact exit path so defer CompactionGuard.FlushAndUnlock persists & unlocks.
 func (r *GatewayRunner) finalizeTurnError(_ context.Context, sess *TurnSession, err error) (RunResult, error) {
+	if sess.CompactionGuard != nil {
+		sess.CompactionGuard.MarkExitPath(ClassifyCompactionExitPath(err, sess.SteeredOut))
+	}
+	var loadedTools []string
+	if sess.ActiveTools != nil {
+		loadedTools = sess.ActiveTools.LoadedToolNames()
+	}
 	return RunResult{
 		ContentMD:       sess.finalText.String(),
-		ToolMeta:        encodeToolMeta(sess.trackedTools),
+		ToolMeta:        encodeToolMetaWithLoadedTools(sess.trackedTools, loadedTools),
 		TokenUsage:      FormatJSON(sess.totalUsage),
 		SessionDir:      sess.sessionDir,
 		ContextManifest: sess.manifestRaw,

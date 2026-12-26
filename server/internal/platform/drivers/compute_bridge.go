@@ -34,6 +34,7 @@ type RunEvent struct {
 	ToolCallID string          `json:"tool_call_id,omitempty"`
 	ToolName   string          `json:"tool_name,omitempty"`
 	Payload    json.RawMessage `json:"payload,omitempty"`
+	Hidden     bool            `json:"hidden,omitempty"`
 }
 
 // RunResult is the terminal output returned upon agent run completion.

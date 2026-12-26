@@ -646,6 +646,7 @@ type AgentStreamEnvelope struct {
 	Timestamp time.Time       `json:"timestamp"`
 	Payload   json.RawMessage `json:"payload,omitempty"`
 	Truncated bool            `json:"truncated,omitempty"`
+	Hidden    bool            `json:"hidden,omitempty"`
 }
 
 // SteerRunRequest carries a mid-flight steer instruction for an active AgentRun.

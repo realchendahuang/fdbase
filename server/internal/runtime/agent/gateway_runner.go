@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/fdbase/fdbase/server/internal/core/gateway"
+	"github.com/fdbase/fdbase/server/internal/platform/drivers"
+	"github.com/fdbase/fdbase/server/internal/platform/memory"
 )
 
 const (
@@ -21,8 +23,8 @@ const (
 	// DefaultGatewayMaxHistoryMessages bounds prior conversation turns injected into the LLM prompt.
 	DefaultGatewayMaxHistoryMessages = 20
 
-	// maxToolResultBytes caps individual tool outputs injected back into LLM context.
-	maxToolResultBytes = 16 * 1024
+	// maxToolResultBytes caps individual tool outputs injected back into LLM context (32 KiB symmetric CAS ceiling).
+	maxToolResultBytes = MaxInlineToolOutputBytes
 
 	// DefaultGatewayToolTimeout bounds each individual tool execution so a hung external
 	// MCP or storage call cannot stall the entire conversation turn.
@@ -72,6 +74,18 @@ type GatewayRunnerConfig struct {
 
 	// GuardsDisabled bypasses anti-degeneration guards when true (equivalent to FDBASE_AGENT_GUARDS_DISABLED=1).
 	GuardsDisabled bool
+
+	// BlobStore optionally enables streaming io.Pipe compaction archiving and >32 KiB CAS tool output spill.
+	BlobStore drivers.BlobStore
+
+	// Admission optionally gates concurrent LLM compaction summarizer calls via KindCompaction (4 MiB).
+	Admission *memory.Admission
+
+	// ThinkingLedger optionally injects a shared bounded 20,000-slot ThinkingBindingLedger (defaults to per-runner).
+	ThinkingLedger *ThinkingBindingLedger
+
+	// CompactionLocks optionally injects a shared per-conversation compaction lock manager.
+	CompactionLocks *CompactionLockManager
 }
 
 // GatewayRunner is FDBase's universal native Go AI Runner:
@@ -100,6 +114,12 @@ func NewGatewayRunner(cfg GatewayRunnerConfig) *GatewayRunner {
 	}
 	if cfg.ToolTimeout <= 0 {
 		cfg.ToolTimeout = DefaultGatewayToolTimeout
+	}
+	if cfg.ThinkingLedger == nil {
+		cfg.ThinkingLedger = NewThinkingBindingLedger()
+	}
+	if cfg.CompactionLocks == nil {
+		cfg.CompactionLocks = NewCompactionLockManager()
 	}
 	return &GatewayRunner{cfg: cfg}
 }
@@ -162,12 +182,21 @@ func (r *GatewayRunner) persistSummaryIfStandalone(ctx context.Context, convID, 
 }
 
 func encodeToolMeta(calls []gatewayTrackedToolCall) json.RawMessage {
-	if len(calls) == 0 {
+	return encodeToolMetaWithLoadedTools(calls, nil)
+}
+
+func encodeToolMetaWithLoadedTools(calls []gatewayTrackedToolCall, loadedTools []string) json.RawMessage {
+	if len(calls) == 0 && len(loadedTools) == 0 {
 		return nil
 	}
-	return FormatJSON(map[string]any{
-		"tool_calls": calls,
-	})
+	m := make(map[string]any, 2)
+	if len(calls) > 0 {
+		m["tool_calls"] = calls
+	}
+	if len(loadedTools) > 0 {
+		m["loaded_tools"] = loadedTools
+	}
+	return FormatJSON(m)
 }
 
 func encodeCitations(citations []CitationRef) json.RawMessage {
