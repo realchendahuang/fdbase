@@ -1038,15 +1038,15 @@ func (s *VFSService) ListShareFolderFiles(ctx context.Context, link *ShareResolv
 	likePrefix := escapeLikePrefix(searchPrefix) + "/%"
 	rows, err := s.pool.Query(ctx, `
 		SELECT f.rel_path, f.size_bytes, COALESCE(f.mime_type, ''), f.updated_at,
-		       COALESCE(v.version_no, 0)
+		       COALESCE(g.published_version_no, 0)
 		FROM space_files f
 		JOIN kb_doc_governance g ON g.file_id = f.id
-		LEFT JOIN space_file_versions v ON v.id = g.published_version_id
 		WHERE f.space_id = $1::uuid
 		  AND f.deleted_at IS NULL
 		  AND g.acl_scope_id IS NULL
 		  AND g.lifecycle_status = 'published'
-		  AND g.published_version_id IS NOT NULL
+		  AND g.published_version_no IS NOT NULL
+		  AND g.published_version_no > 0
 		  AND COALESCE(f.source_role, 'canonical') <> 'raw_archive'
 		  AND f.rel_path LIKE $2 ESCAPE '\'
 		ORDER BY f.rel_path ASC
@@ -1095,7 +1095,7 @@ func (s *VFSService) ListShareFolderFiles(ctx context.Context, link *ShareResolv
 }
 
 // ReadShareFile reads the authorized file bytes for a single-file or folder share link.
-//   - Single-file with `published_only = true`: pins strictly to `published_version_id` snapshot.
+//   - Single-file with `published_only = true`: pins strictly to `published_version_no` snapshot.
 //   - Single-file with `version_pin`: reads that pinned `version_no` snapshot.
 //   - Folder link: validates anti-traversal under `link.TargetPath`, hard-prunes `acl_scope_id IS NOT NULL`
 //     (and fresh restricted ACL policies), enforces `lifecycle_status = 'published'`, and reads published snapshot.
@@ -1127,10 +1127,9 @@ func (s *VFSService) ReadShareFile(ctx context.Context, link *ShareResolvedLink,
 		err = s.pool.QueryRow(ctx, `
 			SELECT f.id::text, f.rel_path, COALESCE(f.mime_type, ''), f.size_bytes,
 			       COALESCE(g.lifecycle_status, 'draft'), g.acl_scope_id::text,
-			       v.version_no, COALESCE(f.source_role, 'canonical')
+			       g.published_version_no, COALESCE(f.source_role, 'canonical')
 			FROM space_files f
 			LEFT JOIN kb_doc_governance g ON g.file_id = f.id
-			LEFT JOIN space_file_versions v ON v.id = g.published_version_id
 			WHERE f.id = $1::uuid AND f.space_id = $2::uuid AND f.deleted_at IS NULL
 			LIMIT 1
 		`, link.TargetID, link.SpaceID).Scan(
@@ -1163,16 +1162,16 @@ func (s *VFSService) ReadShareFile(ctx context.Context, link *ShareResolvedLink,
 		err = s.pool.QueryRow(ctx, `
 			SELECT f.id::text, f.rel_path, COALESCE(f.mime_type, ''), f.size_bytes,
 			       g.lifecycle_status, g.acl_scope_id::text,
-			       v.version_no, COALESCE(f.source_role, 'canonical')
+			       g.published_version_no, COALESCE(f.source_role, 'canonical')
 			FROM space_files f
 			JOIN kb_doc_governance g ON g.file_id = f.id
-			LEFT JOIN space_file_versions v ON v.id = g.published_version_id
 			WHERE f.space_id = $1::uuid
 			  AND f.rel_path = $2
 			  AND f.deleted_at IS NULL
 			  AND g.acl_scope_id IS NULL
 			  AND g.lifecycle_status = 'published'
-			  AND g.published_version_id IS NOT NULL
+			  AND g.published_version_no IS NOT NULL
+			  AND g.published_version_no > 0
 			  AND COALESCE(f.source_role, 'canonical') <> 'raw_archive'
 			LIMIT 1
 		`, link.SpaceID, combined).Scan(

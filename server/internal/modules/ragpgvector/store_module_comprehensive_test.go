@@ -805,6 +805,13 @@ func TestStorePG17_GracefulNoPGVectorDegradation(t *testing.T) {
 			embedding_dim      INT,
 			embedding_model    TEXT NOT NULL DEFAULT '',
 			search_tokens      TSVECTOR NOT NULL DEFAULT ''::tsvector,
+			lifecycle_status   TEXT NOT NULL DEFAULT 'published',
+			authority_score    DOUBLE PRECISION NOT NULL DEFAULT 1.0,
+			acl_scope_id       UUID,
+			allowed_principals TEXT[] NOT NULL DEFAULT '{}'::text[],
+			tags               TEXT[] NOT NULL DEFAULT '{}'::text[],
+			published_at       TIMESTAMPTZ,
+			injection_risk     TEXT NOT NULL DEFAULT 'none',
 			created_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
 			UNIQUE (space_id, source_provider, source_uri, chunk_index)
 		);
