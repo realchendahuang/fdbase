@@ -154,6 +154,43 @@ export interface ToneTokenMeterProps {
   className?: string;
 }
 
+const TOKEN_METER_COPY = {
+  zh: {
+    system: "系统提示",
+    history: "对话历史",
+    files: "上下文文件",
+    output: "模型输出",
+    statusDanger: "即将自动整理",
+    statusWarning: "记忆较满",
+    statusPlenty: "记忆充足",
+    compactBtn: "立即整理对话记忆",
+    manageMemory: "管理对话记忆",
+    techDetails: "技术详情",
+    model: "模型",
+    outputReserve: "输出预留",
+    cache: "缓存命中",
+    cost: "预估费用",
+    speed: "吞吐",
+  },
+  en: {
+    system: "System",
+    history: "History",
+    files: "Files",
+    output: "Output",
+    statusDanger: "Auto-compact soon",
+    statusWarning: "Memory filling",
+    statusPlenty: "Memory plenty",
+    compactBtn: "Compact conversation memory",
+    manageMemory: "Manage conversation memory",
+    techDetails: "Technical details",
+    model: "Model",
+    outputReserve: "Output reserve",
+    cache: "Cache",
+    cost: "Cost",
+    speed: "Speed",
+  },
+} as const;
+
 function formatCompactTokens(n: number): string {
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
   if (n >= 1_000) return `${(n / 1_000).toFixed(n >= 100_000 ? 0 : 1)}k`;
@@ -182,6 +219,7 @@ export function ToneTokenMeter({
 }: ToneTokenMeterProps) {
   const activeLocale = useToneLocale(localeProp);
   const isZh = isToneZhLocale(activeLocale);
+  const copy = TOKEN_METER_COPY[isZh ? "zh" : "en"];
 
   const gauge = React.useMemo(
     () =>
@@ -213,30 +251,30 @@ export function ToneTokenMeter({
     return [
       {
         id: "system",
-        label: isZh ? "系统提示" : "System",
+        label: copy.system,
         tokens: b.system,
         color: "var(--tone-chart-1)",
       },
       {
         id: "history",
-        label: isZh ? "对话历史" : "History",
+        label: copy.history,
         tokens: b.history,
         color: "var(--tone-chart-2)",
       },
       {
         id: "files",
-        label: isZh ? "上下文文件" : "Files",
+        label: copy.files,
         tokens: b.files,
         color: "var(--tone-chart-4)",
       },
       {
         id: "output",
-        label: isZh ? "模型输出" : "Output",
+        label: copy.output,
         tokens: b.output,
         color: "var(--tone-chart-3)",
       },
     ];
-  }, [breakdown, usedTokens, isZh]);
+  }, [breakdown, usedTokens, copy]);
 
   if (gauge.hiddenByDefault && !alwaysVisible) {
     return null;
@@ -249,23 +287,16 @@ export function ToneTokenMeter({
 
   const l0StatusLabel =
     gauge.thresholdLevel === "danger"
-      ? isZh
-        ? "即将自动整理"
-        : "Auto-compact soon"
+      ? copy.statusDanger
       : gauge.thresholdLevel === "warning"
-        ? isZh
-          ? "记忆较满"
-          : "Memory filling"
-        : isZh
-          ? "记忆充足"
-          : "Memory plenty";
+        ? copy.statusWarning
+        : copy.statusPlenty;
 
   const compactStatusCopy = isZh
     ? `将于 ${gauge.triggerPct}% 自动整理对话记忆`
     : `Auto-compacts at ${gauge.triggerPct}%`;
 
-  const resolvedCompactLabel =
-    compactLabel ?? (isZh ? "立即整理对话记忆" : "Compact conversation memory");
+  const resolvedCompactLabel = compactLabel ?? copy.compactBtn;
 
   return (
     <TonePopover
@@ -400,7 +431,7 @@ export function ToneTokenMeter({
                 className="w-full justify-center"
               >
                 <SlidersHorizontal size={12} strokeWidth={TONE_ICON_STROKE} absoluteStrokeWidth />
-                <span>{isZh ? "管理对话记忆" : "Manage conversation memory"}</span>
+                <span>{copy.manageMemory}</span>
               </ToneButton>
             )}
           </div>
@@ -408,14 +439,10 @@ export function ToneTokenMeter({
 
         {/* L2 Technical Diagnostics (Collapsed by Default) */}
         <div className="border-t border-[var(--tone-border)] pt-2">
-          <ToneL2Disclosure
-            defaultOpen={false}
-            locale={activeLocale}
-            label={isZh ? "技术详情" : "Technical details"}
-          >
+          <ToneL2Disclosure defaultOpen={false} locale={activeLocale} label={copy.techDetails}>
             {model && (
               <div className="flex items-center justify-between gap-2">
-                <span className="text-[var(--tone-ink-muted)]">{isZh ? "模型" : "Model"}</span>
+                <span className="text-[var(--tone-ink-muted)]">{copy.model}</span>
                 <span
                   style={{ fontFamily: "var(--tone-font-mono)", fontSize: "var(--tone-text-xs)" }}
                   className="inline-flex items-center rounded-[var(--tone-radius-sm)] bg-[var(--tone-bg-muted)] px-1.5 py-0.5 text-[var(--tone-ink-secondary)]"
@@ -446,7 +473,7 @@ export function ToneTokenMeter({
                   style={{ fontSize: "var(--tone-text-xs)" }}
                   className="tone-tabular flex items-center justify-between text-[var(--tone-ink-muted)]"
                 >
-                  <span>{isZh ? "输出预留" : "Output reserve"}</span>
+                  <span>{copy.outputReserve}</span>
                   <span className="font-medium text-[var(--tone-ink)]">
                     {formatCompactTokens(outputReserve)}
                   </span>
@@ -464,7 +491,7 @@ export function ToneTokenMeter({
                       style={{ fontSize: "var(--tone-text-xs)" }}
                       className="text-[var(--tone-ink-muted)]"
                     >
-                      {isZh ? "缓存命中" : "Cache"}
+                      {copy.cache}
                     </div>
                     <div
                       style={{ fontSize: "var(--tone-text-sm)" }}
@@ -480,7 +507,7 @@ export function ToneTokenMeter({
                       style={{ fontSize: "var(--tone-text-xs)" }}
                       className="text-[var(--tone-ink-muted)]"
                     >
-                      {isZh ? "预估费用" : "Cost"}
+                      {copy.cost}
                     </div>
                     <div
                       style={{ fontSize: "var(--tone-text-sm)" }}
@@ -496,7 +523,7 @@ export function ToneTokenMeter({
                       style={{ fontSize: "var(--tone-text-xs)" }}
                       className="text-[var(--tone-ink-muted)]"
                     >
-                      {isZh ? "吞吐" : "Speed"}
+                      {copy.speed}
                     </div>
                     <div
                       style={{ fontSize: "var(--tone-text-sm)" }}

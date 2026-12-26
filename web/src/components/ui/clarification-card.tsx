@@ -178,10 +178,33 @@ const CLARIFY_ERROR_COPY: Record<string, { zh: string; en: string }> = {
   },
 };
 
-function createLocalHumanErrorTranslator(isZh: boolean): HumanErrorTranslateFn {
+const CLARIFY_UI_COPY = {
+  zh: {
+    returnedNotice: "提问已结束，已为你保留刚才输入的内容",
+    answerLater: "稍后回答",
+    recommended: "推荐",
+    otherPlaceholder: "其他补充…",
+    otherAria: "其他补充",
+    prev: "上一题",
+    submit: "确认提交",
+    next: "下一题",
+  },
+  en: {
+    returnedNotice: "Question ended — your typed draft was preserved in the composer",
+    answerLater: "Answer later",
+    recommended: "Recommended",
+    otherPlaceholder: "Other…",
+    otherAria: "Other answer",
+    prev: "Previous",
+    submit: "Submit",
+    next: "Next",
+  },
+} as const;
+
+function createLocalHumanErrorTranslator(lang: "zh" | "en"): HumanErrorTranslateFn {
   return (key, vars) => {
     const entry = CLARIFY_ERROR_COPY[key] ?? CLARIFY_ERROR_COPY["humanError.unknown"];
-    const template = isZh ? entry.zh : entry.en;
+    const template = entry[lang];
     if (!vars) return template;
     return template.replace(/\{\{(\w+)\}\}/g, (_, name: string) => {
       const value = vars[name];
@@ -212,7 +235,8 @@ export function ToneClarificationCard({
   className = "",
 }: ToneClarificationCardProps) {
   const locale = useToneLocale(localeProp);
-  const isZh = isToneZhLocale(locale);
+  const lang: "zh" | "en" = isToneZhLocale(locale) ? "zh" : "en";
+  const copy = CLARIFY_UI_COPY[lang];
   const motionMode = useToneMotionMode();
   const reduced = motionMode !== "normal";
   const effectiveHitstopMs = reduced ? 0 : Math.max(0, hitstopMs);
@@ -232,14 +256,14 @@ export function ToneClarificationCard({
   const otherDraftsRef = React.useRef<Record<string, string>>({});
   const questionsRef = React.useRef(questions);
   const onReturnDraftRef = React.useRef(onReturnDraftToComposer);
-  const isZhRef = React.useRef(isZh);
+  const langRef = React.useRef<"zh" | "en">(lang);
   const nowRef = React.useRef(now);
   const prevQuestionIdRef = React.useRef(questionId);
 
   otherDraftsRef.current = otherDrafts;
   questionsRef.current = questions;
   onReturnDraftRef.current = onReturnDraftToComposer;
-  isZhRef.current = isZh;
+  langRef.current = lang;
   nowRef.current = now;
 
   // Reset card state when a new clarification round arrives.
@@ -285,9 +309,7 @@ export function ToneClarificationCard({
       }
       if (collected.length > 0) {
         const joined = collected.join("\n\n");
-        const notice = isZhRef.current
-          ? "提问已结束，已为你保留刚才输入的内容"
-          : "Question ended — your typed draft was preserved in the composer";
+        const notice = CLARIFY_UI_COPY[langRef.current].returnedNotice;
         onReturnDraftRef.current?.(joined, notice);
       }
     };
@@ -349,13 +371,13 @@ export function ToneClarificationCard({
       await onSubmit(payload);
     } catch (err) {
       submittedRef.current = false;
-      const presented = formatHumanError(err, createLocalHumanErrorTranslator(isZh));
+      const presented = formatHumanError(err, createLocalHumanErrorTranslator(lang));
       setSubmitError(presented.message);
     } finally {
       setInternalSubmitting(false);
       setHitstopPending(false);
     }
-  }, [buildAnswersPayload, isZh, onSubmit]);
+  }, [buildAnswersPayload, lang, onSubmit]);
 
   const triggerSubmitWithHitstop = React.useCallback(() => {
     if (isSubmitting) return;
@@ -530,7 +552,7 @@ export function ToneClarificationCard({
             className="shrink-0 text-[var(--tone-ink-muted)]"
             aria-hidden="true"
           />
-          <span className="truncate">{isZh ? "稍后回答" : "Answer later"}</span>
+          <span className="truncate">{copy.answerLater}</span>
           <span className="tone-tabular shrink-0 text-[length:var(--tone-text-xs)] text-[var(--tone-ink-muted)]">
             {safeIndex + 1} / {totalQuestions}
           </span>
@@ -578,7 +600,7 @@ export function ToneClarificationCard({
             disabled={isSubmitting}
             onClick={() => setCollapsed(true)}
           >
-            {isZh ? "稍后回答" : "Answer later"}
+            {copy.answerLater}
           </ToneButton>
         </div>
       </div>
@@ -637,7 +659,7 @@ export function ToneClarificationCard({
               <div className="flex shrink-0 items-center gap-2 pt-0.5">
                 {isRecommended && (
                   <ToneBadge tone="neutral" icon={null} size="sm">
-                    {isZh ? "推荐" : "Recommended"}
+                    {copy.recommended}
                   </ToneBadge>
                 )}
                 <span
@@ -687,8 +709,8 @@ export function ToneClarificationCard({
                   handleAdvanceOrSubmit();
                 }
               }}
-              placeholder={isZh ? "其他补充…" : "Other…"}
-              aria-label={isZh ? "其他补充" : "Other answer"}
+              placeholder={copy.otherPlaceholder}
+              aria-label={copy.otherAria}
               leadingIcon={
                 <MessageSquare
                   size={13}
@@ -723,7 +745,7 @@ export function ToneClarificationCard({
               onClick={() => setActiveIndex((prev) => Math.max(0, prev - 1))}
             >
               <ChevronLeft size={14} strokeWidth={TONE_ICON_STROKE} absoluteStrokeWidth />
-              <span>{isZh ? "上一题" : "Previous"}</span>
+              <span>{copy.prev}</span>
             </ToneButton>
           )}
         </div>
@@ -738,7 +760,7 @@ export function ToneClarificationCard({
               onClick={triggerSubmitWithHitstop}
             >
               <Check size={14} strokeWidth={TONE_ICON_STROKE} absoluteStrokeWidth />
-              <span>{isZh ? "确认提交" : "Submit"}</span>
+              <span>{copy.submit}</span>
             </ToneButton>
           ) : (
             <ToneButton
@@ -747,7 +769,7 @@ export function ToneClarificationCard({
               disabled={isSubmitting || !hasCurrentSelection}
               onClick={handleAdvanceOrSubmit}
             >
-              <span>{isZh ? "下一题" : "Next"}</span>
+              <span>{copy.next}</span>
               <ChevronRight size={14} strokeWidth={TONE_ICON_STROKE} absoluteStrokeWidth />
             </ToneButton>
           )}

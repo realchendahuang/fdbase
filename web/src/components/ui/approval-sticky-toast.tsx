@@ -9,7 +9,7 @@ import { ToneBadge } from "@/components/ui/badge";
 import { ToneButton } from "@/components/ui/button";
 import { TONE_ICON_STROKE } from "@/components/ui/icons";
 import { toneCn } from "@/lib/tone-cn";
-import type { ToneLocale } from "@/lib/tone-format";
+import { isToneZhLocale, type ToneLocale } from "@/lib/tone-format";
 import { resolveToneTransition, TONE_DURATIONS, TONE_EASE_OUT } from "@/lib/tone-motion";
 import { useToneLocale, useToneMotionMode } from "@/lib/tone-runtime";
 
@@ -29,6 +29,27 @@ export interface ApprovalStickyVisibilityContext {
   documentVisible?: boolean;
   resolvedByApprovalId?: Readonly<Record<string, unknown>>;
 }
+
+const STICKY_TOAST_COPY = {
+  zh: {
+    low: "低风险",
+    medium: "中风险",
+    high: "高风险",
+    critical: "高危操作",
+    dismissAria: "关闭提醒",
+    dismiss: "稍后处理",
+    inspect: "前往审批",
+  },
+  en: {
+    low: "Low risk",
+    medium: "Medium risk",
+    high: "High risk",
+    critical: "Critical",
+    dismissAria: "Dismiss notification",
+    dismiss: "Dismiss",
+    inspect: "Inspect",
+  },
+} as const;
 
 export function shouldShowApprovalStickyToast(
   item: ApprovalStickyItem,
@@ -79,7 +100,7 @@ export function ToneApprovalStickyToast({
   className = "",
 }: ToneApprovalStickyToastProps) {
   const locale = useToneLocale(localeProp);
-  const isZh = locale === "zh" || locale === "zh-tw";
+  const copy = STICKY_TOAST_COPY[isToneZhLocale(locale) ? "zh" : "en"];
   const motionMode = useToneMotionMode();
   const reduced = motionMode !== "normal";
   const [dismissedIds, setDismissedIds] = React.useState<ReadonlySet<string>>(() => new Set());
@@ -118,29 +139,13 @@ export function ToneApprovalStickyToast({
     if (!riskLevel) return null;
     switch (riskLevel) {
       case "low":
-        return {
-          label: isZh ? "低风险" : "Low risk",
-          tone: "neutral" as const,
-          isAlert: false,
-        };
+        return { label: copy.low, tone: "neutral" as const, isAlert: false };
       case "medium":
-        return {
-          label: isZh ? "中风险" : "Medium risk",
-          tone: "warning" as const,
-          isAlert: false,
-        };
+        return { label: copy.medium, tone: "warning" as const, isAlert: false };
       case "high":
-        return {
-          label: isZh ? "高风险" : "High risk",
-          tone: "destructive" as const,
-          isAlert: true,
-        };
+        return { label: copy.high, tone: "destructive" as const, isAlert: true };
       case "critical":
-        return {
-          label: isZh ? "高危操作" : "Critical",
-          tone: "destructive" as const,
-          isAlert: true,
-        };
+        return { label: copy.critical, tone: "destructive" as const, isAlert: true };
     }
   };
 
@@ -204,7 +209,7 @@ export function ToneApprovalStickyToast({
                 <ToneButton
                   variant="ghost"
                   size="sm"
-                  aria-label={dismissLabel ?? (isZh ? "关闭提醒" : "Dismiss notification")}
+                  aria-label={dismissLabel ?? copy.dismissAria}
                   onClick={() => handleDismiss(item.id)}
                   className="shrink-0"
                 >
@@ -213,7 +218,7 @@ export function ToneApprovalStickyToast({
               </div>
               <div className="mt-3 flex items-center justify-end gap-2">
                 <ToneButton variant="ghost" size="sm" onClick={() => handleDismiss(item.id)}>
-                  {dismissLabel ?? (isZh ? "稍后处理" : "Dismiss")}
+                  {dismissLabel ?? copy.dismiss}
                 </ToneButton>
                 {onInspect && (
                   <ToneButton
@@ -221,7 +226,7 @@ export function ToneApprovalStickyToast({
                     size="sm"
                     onClick={() => onInspect(item)}
                   >
-                    <span>{inspectLabel ?? (isZh ? "前往审批" : "Inspect")}</span>
+                    <span>{inspectLabel ?? copy.inspect}</span>
                     <ArrowUpRight size={13} strokeWidth={TONE_ICON_STROKE} absoluteStrokeWidth />
                   </ToneButton>
                 )}

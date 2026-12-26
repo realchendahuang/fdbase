@@ -2,8 +2,11 @@
  * Pure token, trigger, alias, materialization, slash-source sorting,
  * attachment undo, and draft stash helpers for TonePromptComposer (ADR-0017 PR-07).
  *
- * Strictly zero DOM/React dependencies and zero raw `fdb://` URI leaks in S0 draft text.
+ * Strictly zero DOM/React runtime dependencies and zero raw `fdb://` URI leaks in S0 draft text.
  */
+import type * as React from "react";
+import type { ToneModelOption, ToneModelParams } from "@/components/ui/model-switcher";
+import type { ToneLocale } from "@/lib/tone-format";
 
 export type ToneMentionKind =
   | "file"
@@ -578,4 +581,374 @@ export function popComposerStash(
   const remaining = [...existing.slice(0, idx), ...existing.slice(idx + 1)];
   saveComposerStash(remaining, scopeKey, storage);
   return { item, remaining };
+}
+
+// ============================================================================
+// Pure Composer UI Copy, Filtering, Navigation & DOM Focus Guards
+// ============================================================================
+
+export const COMPOSER_UI_COPY = {
+  zh: {
+    placeholder: "输入任务、/ 命令或 @ 引用文件...",
+    slashAria: "斜杠命令",
+    mentionAria: "引用候选项",
+    slashHeader: "命令 (/)",
+    mentionHeader: "引用 (@)",
+    publicBanner: "仅显示本空间全员可见的资料",
+    searchingRefs: "正在检索引用...",
+    noMatchingRefs: "未找到匹配资料",
+    stashAria: "暂存草稿",
+    addAttachment: "添加附件",
+    stashDraft: "暂存草稿",
+    stashDraftTitle: "暂存草稿 (Cmd/Ctrl+S)",
+    restoreStashTitle: "恢复暂存草稿 (Cmd/Ctrl+S)",
+    selectModel: "选择模型",
+    stop: "停止",
+    send: "发送",
+    sources: {
+      builtin: "内置",
+      skill: "技能",
+      prompt: "提示词",
+      agent: "智能体",
+      plugin: "插件",
+    },
+  },
+  en: {
+    placeholder: "Ask, type / command, or @mention...",
+    slashAria: "Slash commands",
+    mentionAria: "Mention suggestions",
+    slashHeader: "Commands (/)",
+    mentionHeader: "Mentions (@)",
+    publicBanner: "Showing workspace-public references only",
+    searchingRefs: "Searching references...",
+    noMatchingRefs: "No matching references",
+    stashAria: "Stashed drafts",
+    addAttachment: "Add attachment",
+    stashDraft: "Stash draft",
+    stashDraftTitle: "Stash draft (Cmd/Ctrl+S)",
+    restoreStashTitle: "Restore stashed draft (Cmd/Ctrl+S)",
+    selectModel: "Select model",
+    stop: "Stop",
+    send: "Send",
+    sources: {
+      builtin: "Built-in",
+      skill: "Skills",
+      prompt: "Prompts",
+      agent: "Agents",
+      plugin: "Plugins",
+    },
+  },
+} as const;
+
+export function getSlashSourceLabel(source: ToneSlashCommandSource, lang: "zh" | "en"): string {
+  return COMPOSER_UI_COPY[lang].sources[source];
+}
+
+export function isEditableOrDialogElement(
+  el: Element | null,
+  ownTextarea: HTMLTextAreaElement | null,
+): boolean {
+  if (!el) return false;
+  if (el === ownTextarea) return true;
+  const tag = el.tagName;
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+  if ((el as HTMLElement).isContentEditable) return true;
+  if (el.closest('[role="dialog"], [aria-modal="true"], dialog[open]')) return true;
+  return false;
+}
+
+export function hasOpenExternalDialog(ownTextarea: HTMLTextAreaElement | null): boolean {
+  if (typeof document === "undefined") return false;
+  const dialogs = document.querySelectorAll('[role="dialog"][aria-modal="true"], dialog[open]');
+  for (const dialog of dialogs) {
+    if (!ownTextarea || !dialog.contains(ownTextarea)) return true;
+  }
+  return false;
+}
+
+export function hasNonEmptySelection(): boolean {
+  if (typeof window === "undefined") return false;
+  const sel = window.getSelection();
+  return Boolean(sel && sel.toString().length > 0);
+}
+
+export function filterAndSortSlashCommands<
+  T extends {
+    command: string;
+    label: string;
+    description?: string;
+    source?: ToneSlashCommandSource;
+  },
+>(commands: ReadonlyArray<T>, query: string): T[] {
+  const q = query.toLowerCase();
+  const filtered = commands.filter(
+    (cmd) =>
+      cmd.command.toLowerCase().includes(q) ||
+      cmd.label.toLowerCase().includes(q) ||
+      (cmd.description ?? "").toLowerCase().includes(q),
+  );
+  return sortSlashCommandsBySource(filtered);
+}
+
+export function mergeMentionCandidates<
+  T extends { id: string; label: string; kind: ToneMentionKind; uri?: string; snippet?: string },
+>(
+  remote: ReadonlyArray<T>,
+  local: ReadonlyArray<T>,
+  query: string,
+  kindFilter?: ToneMentionKind,
+): T[] {
+  const q = query.toLowerCase();
+  const localMatches = local.filter((m) => {
+    if (kindFilter && m.kind !== kindFilter) return false;
+    if (!q) return true;
+    return (
+      m.label.toLowerCase().includes(q) ||
+      m.kind.toLowerCase().includes(q) ||
+      (m.snippet ?? "").toLowerCase().includes(q)
+    );
+  });
+  const merged: T[] = [];
+  const seen = new Set<string>();
+  for (const item of [...remote, ...localMatches]) {
+    if (kindFilter && item.kind !== kindFilter) continue;
+    const key = item.uri || `${item.kind}:${item.id}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    merged.push(item);
+  }
+  return merged;
+}
+
+export function pruneOrphanedDraftRefTokens(
+  nextVal: string,
+  tokens: ReadonlyArray<DraftRefToken>,
+  removedToken: DraftRefToken,
+): DraftRefToken[] {
+  const remaining = findComposerTokenSegments(nextVal, tokens);
+  const remainingUris = new Set(remaining.map((s) => s.token.uri));
+  const remainingAliases = new Set(remaining.map((s) => s.token.alias));
+  return tokens.filter(
+    (tok) => tok !== removedToken || remainingUris.has(tok.uri) || remainingAliases.has(tok.alias),
+  );
+}
+
+export function matchComposerListNavKey(e: {
+  key: string;
+  ctrlKey: boolean;
+  metaKey: boolean;
+  altKey: boolean;
+  shiftKey: boolean;
+}): "next" | "prev" | "commit" | "dismiss" | null {
+  const lower = e.key.toLowerCase();
+  if (
+    e.key === "ArrowDown" ||
+    (e.ctrlKey && !e.metaKey && !e.altKey && lower === "n") ||
+    (e.key === "Tab" && !e.shiftKey)
+  ) {
+    return "next";
+  }
+  if (
+    e.key === "ArrowUp" ||
+    (e.ctrlKey && !e.metaKey && !e.altKey && lower === "p") ||
+    (e.key === "Tab" && e.shiftKey)
+  ) {
+    return "prev";
+  }
+  if (e.key === "Enter") return "commit";
+  if (e.key === "Escape") return "dismiss";
+  return null;
+}
+
+export function isComposerStashShortcut(e: {
+  key: string;
+  ctrlKey: boolean;
+  metaKey: boolean;
+  altKey: boolean;
+  shiftKey: boolean;
+}): boolean {
+  return (
+    e.key.toLowerCase() === "s" &&
+    (((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey) ||
+      (e.altKey && e.shiftKey && !e.metaKey && !e.ctrlKey))
+  );
+}
+
+export function isComposerUndoShortcut(e: {
+  key: string;
+  ctrlKey: boolean;
+  metaKey: boolean;
+  altKey: boolean;
+  shiftKey: boolean;
+}): boolean {
+  return (e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "z";
+}
+
+export interface ToneMentionChip {
+  id: string;
+  label: string;
+  kind: ToneMentionKind;
+  uri?: string;
+  entityId?: string;
+  snippet?: string;
+}
+
+export interface TonePromptAttachment {
+  id: string;
+  name: string;
+  kind?: "image" | "file" | "audio";
+  previewUrl?: string;
+  size?: string;
+}
+
+export interface ToneSlashCommand {
+  id: string;
+  command: string;
+  label: string;
+  description?: string;
+  group?: string;
+  source?: ToneSlashCommandSource;
+  icon?: React.ReactNode;
+}
+
+export interface ToneComposerSubmitPayload {
+  rawText: string;
+  materializedText: string;
+  contextRefs: DraftRefToken[];
+  mode: "send" | "steer" | "queue";
+}
+
+export interface ToneComposerFollowUpPayload {
+  rawText: string;
+  materializedText: string;
+  contextRefs: DraftRefToken[];
+}
+
+export type ToneMentionSearchResult =
+  | ReadonlyArray<ToneMentionChip>
+  | {
+      items: ReadonlyArray<ToneMentionChip>;
+      visibilityScope?: "space_public" | "caller_private";
+      visibilityNotice?: string;
+    };
+
+export interface TonePromptComposerProps {
+  value: string;
+  onChange: (val: string) => void;
+  onSubmit: () => void;
+  onSubmitPayload?: (payload: ToneComposerSubmitPayload) => void;
+  onSteer?: (payload: ToneComposerFollowUpPayload) => void;
+  onQueue?: (payload: ToneComposerFollowUpPayload) => void;
+  onStop?: () => void;
+  streaming?: boolean;
+  placeholder?: string;
+  mentions?: ReadonlyArray<ToneMentionChip>;
+  onRemoveMention?: (id: string) => void;
+  refTokens?: ReadonlyArray<DraftRefToken>;
+  onRefTokensChange?: (next: DraftRefToken[]) => void;
+  attachments?: ReadonlyArray<TonePromptAttachment>;
+  onAddAttachment?: () => void;
+  onFilesAdded?: (files: File[]) => void;
+  onPasteFiles?: (files: File[]) => void;
+  accept?: string;
+  onRemoveAttachment?: (id: string) => void;
+  onRestoreAttachment?: (attachment: TonePromptAttachment, index: number) => void;
+  slashCommands?: ReadonlyArray<ToneSlashCommand>;
+  mentionCandidates?: ReadonlyArray<ToneMentionChip>;
+  onSearchMentions?: (
+    query: string,
+    opts: {
+      kind?: ToneMentionKind;
+      signal: AbortSignal;
+      channelVisibility?: "public" | "private";
+    },
+  ) => Promise<ToneMentionSearchResult>;
+  channelVisibility?: "public" | "private";
+  onSelectSlashCommand?: (command: ToneSlashCommand) => void;
+  onSelectMention?: (mention: ToneMentionChip) => void;
+  onEditLastMessage?: () => void;
+  enableTypeToFocus?: boolean;
+  stashScopeKey?: string;
+  ghostSuggestion?: string;
+  isEditing?: boolean;
+  models?: ReadonlyArray<ToneModelOption>;
+  model?: string;
+  onModelChange?: (m: string) => void;
+  modelParams?: ToneModelParams;
+  onModelParamsChange?: (next: ToneModelParams) => void;
+  contextPercent?: number;
+  contextLabel?: string;
+  showContext?: boolean;
+  toolbarLeading?: React.ReactNode;
+  toolbarTrailing?: React.ReactNode;
+  statusSlot?: React.ReactNode;
+  stickyKeyboard?: boolean;
+  threadId?: string;
+  onTypingActivity?: () => void;
+  now?: () => number;
+  locale?: ToneLocale;
+  className?: string;
+}
+
+export function normalizeMentionSearchResult(res: ToneMentionSearchResult): {
+  items: ReadonlyArray<ToneMentionChip>;
+  visibilityScope?: "space_public" | "caller_private";
+  visibilityNotice?: string;
+} {
+  if (Array.isArray(res)) return { items: res };
+  const obj = res as {
+    items: ReadonlyArray<ToneMentionChip>;
+    visibilityScope?: "space_public" | "caller_private";
+    visibilityNotice?: string;
+  };
+  return {
+    items: obj.items ?? [],
+    visibilityScope: obj.visibilityScope,
+    visibilityNotice: obj.visibilityNotice,
+  };
+}
+
+export function resolveMentionInsertion(
+  value: string,
+  tokenStart: number,
+  tokenEnd: number,
+  mention: ToneMentionChip,
+  activeRefTokens: ReadonlyArray<DraftRefToken>,
+  hasOnSelectMention: boolean,
+): {
+  nextValue: string;
+  nextCaret: number;
+  nextTokens?: DraftRefToken[];
+  focusCaret: boolean;
+} {
+  const before = value.slice(0, tokenStart);
+  const after = value.slice(tokenEnd);
+  if (mention.uri) {
+    const { alias, reused } = allocateDraftRefAlias(mention.label, mention.uri, activeRefTokens);
+    const nextTokens = reused
+      ? undefined
+      : [
+          ...activeRefTokens,
+          {
+            alias,
+            kind: mention.kind,
+            uri: mention.uri,
+            entityId: mention.entityId ?? mention.id,
+            origin: "mention" as const,
+          },
+        ];
+    const inserted = `@${alias} `;
+    return {
+      nextValue: `${before}${inserted}${after}`,
+      nextCaret: before.length + inserted.length,
+      nextTokens,
+      focusCaret: true,
+    };
+  }
+  const inserted = hasOnSelectMention ? "" : `@${mention.label} `;
+  return {
+    nextValue: `${before}${inserted}${after}`,
+    nextCaret: before.length + inserted.length,
+    focusCaret: false,
+  };
 }
