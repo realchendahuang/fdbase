@@ -45,6 +45,40 @@ FONT_PKG_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Tightly scoped pre-existing Web baseline exemptions (build-time dev tools & MiSans font
+# already present in web/pnpm-lock.yaml prior to ADR-0017; never shipped as copyleft runtime code).
+# Adding any NEW MPL-2.0 / CC-BY-4.0 / Unknown dependency remains strictly blocked.
+WEB_BASELINE_LICENSE_EXEMPTIONS: list[tuple[re.Pattern[str], set[str], str]] = [
+    (
+        re.compile(r"^@luzixu/mi-sans$", re.IGNORECASE),
+        {"Unknown"},
+        "pre-existing MiSans commercial-free font package (missing SPDX field in package.json)",
+    ),
+    (
+        re.compile(r"^lightningcss(-[a-z0-9-]+)?$", re.IGNORECASE),
+        {"MPL-2.0"},
+        "pre-existing Tailwind v4 build-time CSS compiler (dev-only, not bundled in runtime)",
+    ),
+    (
+        re.compile(r"^@resvg/resvg-js(-[a-z0-9-]+)?$", re.IGNORECASE),
+        {"MPL-2.0"},
+        "pre-existing dev-time SVG->PNG icon build tool (dev-only, not bundled in runtime)",
+    ),
+    (
+        re.compile(r"^caniuse-lite$", re.IGNORECASE),
+        {"CC-BY-4.0"},
+        "pre-existing browserslist build-time database (dev-only, not bundled in runtime)",
+    ),
+]
+
+
+def check_web_baseline_exemption(expr: str, pkg_name: str) -> str | None:
+    norm = (expr or "").strip() or "Unknown"
+    for rx, allowed_exprs, reason in WEB_BASELINE_LICENSE_EXEMPTIONS:
+        if rx.match(pkg_name.strip()) and norm in allowed_exprs:
+            return reason
+    return None
+
 FORBIDDEN_PKG_PATTERNS = [
     (re.compile(r"(^|/|@)strudel($|/|-)", re.IGNORECASE), "forbidden AGPL package family (@strudel/strudel)"),
     (re.compile(r"(^|/)elkjs($|/)", re.IGNORECASE), "forbidden EPL-2.0 package (elkjs)"),
@@ -114,6 +148,10 @@ def evaluate_spdx_expression(expr: str, pkg_name: str) -> tuple[bool, str]:
     """
     if is_first_party_pkg(pkg_name):
         return True, "first-party"
+
+    exempt_reason = check_web_baseline_exemption(expr, pkg_name)
+    if exempt_reason:
+        return True, exempt_reason
 
     raw = (expr or "").strip()
     if not raw or raw.lower() in {"unknown", "none", "unlicensed", "custom"}:
@@ -269,6 +307,11 @@ def run_self_tests() -> None:
         ("(MIT AND BSD-3-Clause)", "combo-ok"),
         ("OFL-1.1", "@fontsource-variable/instrument-sans"),
         ("Unknown", "@fdbase/web"),
+        ("Unknown", "@luzixu/mi-sans"),
+        ("MPL-2.0", "lightningcss"),
+        ("MPL-2.0", "lightningcss-linux-x64-gnu"),
+        ("MPL-2.0", "@resvg/resvg-js"),
+        ("CC-BY-4.0", "caniuse-lite"),
     ]
     for lic, pkg in pos:
         ok, reason = evaluate_spdx_expression(lic, pkg)
