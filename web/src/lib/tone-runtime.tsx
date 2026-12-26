@@ -3,6 +3,7 @@
 import * as React from "react";
 import type { ToneLocale } from "@/lib/tone-format";
 import { resolveToneTransition, type ToneMotionMode, type ToneTransition } from "@/lib/tone-motion";
+import { IME_POST_COMPOSITION_GUARD_MS } from "@/lib/tone-ux-timings";
 
 export interface ToneUiMessages {
   readonly close: string;
@@ -514,6 +515,19 @@ export function mergeRefs<T>(
 export function isImeComposing(e: React.KeyboardEvent<unknown> | KeyboardEvent): boolean {
   const native = "nativeEvent" in e ? e.nativeEvent : e;
   return native.isComposing || e.keyCode === 229;
+}
+
+/**
+ * Returns `true` during the Safari/WebKit trailing-frame window (`<= 16ms`) right after
+ * `compositionend` so a confirmation Enter never triggers submit.
+ */
+export function isWithinPostCompositionGuard(
+  lastEndMs: number,
+  nowMs: number,
+  guardMs = IME_POST_COMPOSITION_GUARD_MS,
+): boolean {
+  if (!Number.isFinite(lastEndMs)) return false;
+  return nowMs >= lastEndMs && nowMs - lastEndMs <= guardMs;
 }
 
 export type ToneGlassTier = "bar" | "floating";

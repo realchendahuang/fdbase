@@ -31,6 +31,8 @@ import {
 } from "@/components/ui/model-switcher";
 import { ToneCollapse } from "@/components/ui/presence";
 import { ToneProgressRing } from "@/components/ui/progress-ring";
+import { useImeGuard } from "@/components/ui/use-ime-guard";
+import { useStopSendCoyoteGuard } from "@/components/ui/use-stop-send-coyote-guard";
 
 export interface ToneMentionChip {
   id: string;
@@ -87,6 +89,9 @@ export function TonePromptComposer({
   toolbarTrailing,
   statusSlot,
   stickyKeyboard = true,
+  threadId,
+  onTypingActivity,
+  now,
   locale: localeProp,
   className = "",
 }: {
@@ -129,6 +134,12 @@ export function TonePromptComposer({
   /** Optional subtle status indicator placed next to the submit button. */
   statusSlot?: React.ReactNode;
   stickyKeyboard?: boolean;
+  /** Optional active thread identifier for isolating Stop->Send coyote windows across threads. */
+  threadId?: string;
+  /** Optional callback fired on composer typing activity to arm approval typing guards. */
+  onTypingActivity?: () => void;
+  /** Optional clock override for deterministic timing tests. */
+  now?: () => number;
   locale?: ToneLocale;
   className?: string;
 }) {
@@ -137,6 +148,8 @@ export function TonePromptComposer({
   const motionMode = useToneMotionMode();
   const reduced = motionMode !== "normal";
   const { keyboardInset } = useToneVisualViewport({ enabled: stickyKeyboard });
+  const imeGuard = useImeGuard({ now });
+  const coyoteGuard = useStopSendCoyoteGuard({ streaming, threadId, now });
   const composerId = React.useId();
   const listboxId = `${composerId}-menu`;
   const textareaRef = React.useRef<HTMLTextAreaElement | null>(null);
@@ -560,7 +573,10 @@ export function TonePromptComposer({
         aria-activedescendant={activeOptionId}
         aria-autocomplete="list"
         value={value}
+        onCompositionStart={imeGuard.onCompositionStart}
+        onCompositionEnd={imeGuard.onCompositionEnd}
         onChange={(e) => {
+          onTypingActivity?.();
           onChange(e.target.value);
           setCaretPos(e.target.selectionStart ?? e.target.value.length);
           setMenuDismissedAt(null);
@@ -585,7 +601,10 @@ export function TonePromptComposer({
             : undefined
         }
         onKeyDown={(e) => {
-          if (isImeComposing(e)) return;
+          if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
+            onTypingActivity?.();
+          }
+          if (isImeComposing(e) || imeGuard.isBlockedByIme(e)) return;
           if (!activeTrigger && e.key === "ArrowUp" && !value && onEditLastMessage) {
             e.preventDefault();
             onEditLastMessage();
@@ -617,12 +636,19 @@ export function TonePromptComposer({
           }
           if (e.key === "Escape" && streaming && onStop) {
             e.preventDefault();
+            coyoteGuard.markManualStop();
             onStop();
             return;
           }
           if (e.key === "Enter" && !e.shiftKey) {
             e.preventDefault();
-            if (!streaming && (value.trim() || attachments.length > 0)) onSubmit();
+            if (
+              !streaming &&
+              coyoteGuard.canTriggerKeyboardSubmit() &&
+              (value.trim() || attachments.length > 0)
+            ) {
+              onSubmit();
+            }
           }
         }}
         placeholder={resolvedPlaceholder}
@@ -704,7 +730,15 @@ export function TonePromptComposer({
             variant="primary"
             size="icon-sm"
             className="tone-touch-target"
-            onClick={streaming ? onStop : onSubmit}
+            onClick={() => {
+              if (streaming) {
+                coyoteGuard.markManualStop();
+                onStop?.();
+                return;
+              }
+              if (!coyoteGuard.canTriggerPointerSubmit()) return;
+              onSubmit();
+            }}
             disabled={!canSend}
             aria-label={streaming ? (isZh ? "停止" : "Stop") : isZh ? "发送" : "Send"}
           >
