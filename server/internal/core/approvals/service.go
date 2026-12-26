@@ -477,11 +477,15 @@ func (s *Service) DecideWithOptions(ctx context.Context, id, actor, decision, no
 
 // Cancel transitions a pending approval request to cancelled atomically.
 func (s *Service) Cancel(ctx context.Context, id, actor string) (ApprovalRequest, error) {
-	id = strings.TrimSpace(id)
+	return s.CancelWithReason(ctx, id, actor, "")
+}
+
+// CancelWithReason transitions a pending approval request to status='cancelled' atomically and records an optional reason.
+func (s *Service) CancelWithReason(ctx context.Context, id, actor, reason string) (ApprovalRequest, error) {
+	id, actor, reason = strings.TrimSpace(id), strings.TrimSpace(actor), strings.TrimSpace(reason)
 	if _, err := uuid.Parse(id); err != nil {
 		return ApprovalRequest{}, fmt.Errorf("%w: invalid approval id %q", ErrInvalidInput, id)
 	}
-	actor = strings.TrimSpace(actor)
 	if actor == "" {
 		actor = "system"
 	}
@@ -494,7 +498,6 @@ func (s *Service) Cancel(ctx context.Context, id, actor string) (ApprovalRequest
 	}
 
 	now := s.now()
-
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return ApprovalRequest{}, fmt.Errorf("approvals: begin cancel tx: %w", err)
@@ -506,6 +509,7 @@ func (s *Service) Cancel(ctx context.Context, id, actor string) (ApprovalRequest
 		UPDATE approval_requests
 		SET status = 'cancelled',
 		    decided_by = NULLIF($2, '')::uuid,
+		    decision_note = CASE WHEN $4 <> '' THEN $4 ELSE decision_note END,
 		    decided_at = $3,
 		    updated_at = $3
 		WHERE id = $1::uuid
@@ -517,7 +521,7 @@ func (s *Service) Cancel(ctx context.Context, id, actor string) (ApprovalRequest
 			kind, status, context_summary, payload, im_message_ref,
 			COALESCE(requested_by::text, ''), COALESCE(decided_by::text, ''),
 			decision_note, decided_at, expires_at, created_at, updated_at
-	`, id, decidedByUUID, now).Scan(
+	`, id, decidedByUUID, now, reason).Scan(
 		&req.ID, &req.OrgID, &req.SpaceID,
 		&req.ConversationID, &req.RunID,
 		&req.Kind, &req.Status, &req.ContextSummary, &req.Payload, &req.IMMessageRef,
@@ -532,25 +536,17 @@ func (s *Service) Cancel(ctx context.Context, id, actor string) (ApprovalRequest
 	}
 
 	req.SpaceSlug = lookupSpaceSlug(ctx, tx, req.SpaceID)
-
-	// Enqueue durable HITL resume before writing audit_logs so audit_logs stays
-	// the final statement before COMMIT (minimizing audit shard lock duration).
 	if err := enqueueHITLResumeTx(ctx, tx, req, StatusCancelled); err != nil {
 		return ApprovalRequest{}, err
 	}
 
+	detail := map[string]any{"kind": req.Kind, "space_slug": req.SpaceSlug}
+	if reason != "" {
+		detail["cancel_reason"] = reason
+	}
 	if err := insertAuditLog(ctx, tx, AuditEntry{
-		OrgID:      req.OrgID,
-		SpaceID:    req.SpaceID,
-		ActorType:  actorType,
-		ActorID:    actor,
-		Action:     "approval.cancelled",
-		TargetType: "approval_request",
-		TargetID:   req.ID,
-		Detail: map[string]any{
-			"kind":       req.Kind,
-			"space_slug": req.SpaceSlug,
-		},
+		OrgID: req.OrgID, SpaceID: req.SpaceID, ActorType: actorType, ActorID: actor,
+		Action: "approval.cancelled", TargetType: "approval_request", TargetID: req.ID, Detail: detail,
 	}); err != nil {
 		return ApprovalRequest{}, err
 	}

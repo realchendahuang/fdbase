@@ -26,6 +26,7 @@
 | **ADR-0014** | `Accepted` | `DECISIONS.md` #37 | [ADR-0014: 个人/企业 AI-Native 双模式模块化数字化底座与 4 项架构裁决](ADR-0014-dual-mode-modular-ai-base.md) |
 | **ADR-0015** | `Accepted` | `DECISIONS.md` #38 | [ADR-0015: 100% 纯外置「百倍优化（100x）」企业邮件归档与行动双插件架构及主仓行业中立 `L2-CAS-01` 数据面](ADR-0015-100x-mail-archive-and-action-plugins.md) |
 | **ADR-0016** | `Accepted` | `DECISIONS.md` #39 | [ADR-0016: FDBase 百倍第一性原理性能优化立宪（对标 Palantir · 512 MB 单二进制 + PG17 + S3）](ADR-0016-first-principles-100x-performance.md) |
+| **ADR-0017** | `Accepted` | `DECISIONS.md` #44 | [ADR-0017: FDBase × Alma 百倍第一性原理 Agent 交互与智能体引擎吸收立宪](ADR-0017-first-principles-100x-agent-interaction.md) |
 
 ## 标准模板
 

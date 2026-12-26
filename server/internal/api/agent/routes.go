@@ -22,6 +22,7 @@ import (
 	"github.com/fdbase/fdbase/server/internal/ext/contracts"
 	"github.com/fdbase/fdbase/server/internal/platform/compute"
 	"github.com/fdbase/fdbase/server/internal/platform/ha"
+	"github.com/fdbase/fdbase/server/internal/platform/memory"
 	runtimeagent "github.com/fdbase/fdbase/server/internal/runtime/agent"
 	"github.com/fdbase/fdbase/server/internal/storage"
 )
@@ -41,6 +42,10 @@ func init() {
 			return http.StatusConflict, "ERR_LEASE_STALE"
 		case errors.Is(err, runtimeagent.ErrInvalid):
 			return http.StatusBadRequest, "INVALID_INPUT"
+		case errors.Is(err, memory.ErrGatewayRunLimitExceeded):
+			return http.StatusTooManyRequests, "RATE_LIMITED"
+		case errors.Is(err, memory.ErrMemoryHighWatermark):
+			return http.StatusServiceUnavailable, "SERVICE_UNAVAILABLE"
 		case errors.Is(err, runtimeagent.ErrAdmissionDenied),
 			errors.Is(err, runtimeagent.ErrRunnerUnavailable):
 			return http.StatusServiceUnavailable, "SERVICE_UNAVAILABLE"
@@ -392,6 +397,18 @@ func (h *Handler) RegisterHuma(api huma.API) {
 			Timeout:             timeout,
 		})
 		if err != nil {
+			if errors.Is(err, memory.ErrGatewayRunLimitExceeded) {
+				return nil, huma.ErrorWithHeaders(
+					httpx.NewCodedError(http.StatusTooManyRequests, "RATE_LIMITED", err.Error()),
+					http.Header{"Retry-After": {"5"}},
+				)
+			}
+			if errors.Is(err, memory.ErrMemoryHighWatermark) {
+				return nil, huma.ErrorWithHeaders(
+					httpx.NewCodedError(http.StatusServiceUnavailable, "SERVICE_UNAVAILABLE", "service unavailable: memory high watermark"),
+					http.Header{"Retry-After": {"10"}},
+				)
+			}
 			return nil, httpx.MapErr(err)
 		}
 		return &CreateAgentRunOutput{Body: res}, nil
