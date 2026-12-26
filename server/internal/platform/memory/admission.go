@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime"
 	"runtime/debug"
 	"strconv"
 	"strings"
@@ -14,15 +15,30 @@ import (
 	"golang.org/x/sync/semaphore"
 )
 
-// TaskKind classifies heavy workloads coordinated by the global memory admission controller.
+// TaskKind classifies workloads coordinated by the global memory admission controller.
 type TaskKind string
 
 const (
-	KindPi       TaskKind = "pi"
-	KindDuckDB   TaskKind = "duckdb"
-	KindExcelize TaskKind = "excelize"
-	KindRefinery TaskKind = "refinery"
-	KindHNSW     TaskKind = "hnsw"
+	KindPi         TaskKind = "pi"
+	KindDuckDB     TaskKind = "duckdb"
+	KindExcelize   TaskKind = "excelize"
+	KindRefinery   TaskKind = "refinery"
+	KindHNSW       TaskKind = "hnsw"
+	KindGatewayRun TaskKind = "gateway_run"
+	KindCompaction TaskKind = "compaction"
+	KindQJS        TaskKind = "qjs"
+
+	DefaultWeightGatewayRunMB = 2
+	DefaultWeightCompactionMB = 4
+	DefaultWeightQJSMB        = 32
+
+	MaxConcurrentGatewayRunsGlobal = 50
+	MaxConcurrentGatewayRunsPerOrg = 15
+
+	// SoftHeapWatermarkBytes (80% of 400 MiB DefaultGoMemLimitBytes) signals background warmup backpressure.
+	SoftHeapWatermarkBytes uint64 = 320 << 20
+	// HardHeapWatermarkBytes (90% of 400 MiB DefaultGoMemLimitBytes) fast-fails new GatewayRun and QJS tasks.
+	HardHeapWatermarkBytes uint64 = 360 << 20
 
 	// FallbackHostMemoryMB is used when host RAM cannot be detected on an unsupported platform.
 	FallbackHostMemoryMB = 4096
@@ -45,18 +61,35 @@ const (
 )
 
 var (
-	ErrUnknownTaskKind = errors.New("memory: unknown task kind")
-	ErrExceedsBudget   = errors.New("memory: requested weight exceeds total memory budget")
+	ErrUnknownTaskKind         = errors.New("memory: unknown task kind")
+	ErrExceedsBudget           = errors.New("memory: requested weight exceeds total memory budget")
+	ErrGatewayRunLimitExceeded = errors.New("memory: concurrent gateway run limit exceeded")
+	ErrMemoryHighWatermark     = errors.New("memory: heap usage above hard watermark")
 )
 
-// Config configures the global heavy-task memory admission controller.
+// WatermarkLevel classifies live Go heap memory pressure relative to the 400 MiB soft limit.
+type WatermarkLevel uint8
+
+const (
+	WatermarkNormal WatermarkLevel = iota
+	WatermarkSoft
+	WatermarkHard
+)
+
+// Controller is an alias for Admission for ergonomic cross-package dependency injection.
+type Controller = Admission
+
+// Config configures the global memory admission controller.
 // All zero fields are dynamically derived from detected host/cgroup RAM so small
-// 4GB/8GB boxes stay OOM-safe while larger servers can freely raise every quota.
+// 512MB/4GB/8GB boxes stay OOM-safe while larger servers can freely raise every quota.
 type Config struct {
 	HostMemoryMB         int
 	TotalBudgetMB        int
 	MaintenanceWorkMemMB int
 	DefaultWeights       map[TaskKind]int
+	MaxGatewayRunsGlobal int
+	MaxGatewayRunsPerOrg int
+	HeapInuseReader      func() uint64
 }
 
 // Snapshot reports live memory admission utilization for observability and /metrics.
@@ -66,11 +99,12 @@ type Snapshot struct {
 	UsedMB               int              `json:"used_mb"`
 	AvailableMB          int              `json:"available_mb"`
 	MaintenanceWorkMemMB int              `json:"maintenance_work_mem_mb"`
+	Watermark            WatermarkLevel   `json:"watermark"`
 	ActiveByKind         map[TaskKind]int `json:"active_by_kind"`
 	UsedByKindMB         map[TaskKind]int `json:"used_by_kind_mb"`
 }
 
-// Lease represents an admitted memory reservation that must be released when the heavy task completes.
+// Lease represents an admitted memory reservation that must be released when the task completes.
 type Lease struct {
 	admission  *Admission
 	kind       TaskKind
@@ -113,23 +147,44 @@ func (l *Lease) Release() {
 	})
 }
 
-// Admission coordinates concurrent heavy workloads (pi, duckdb, excelize, refinery, hnsw)
-// under a shared memory budget to prevent OOM spikes on small hosts.
+// Admission coordinates concurrent heavy and streaming workloads (pi, gateway_run, compaction,
+// qjs, duckdb, excelize, refinery, hnsw) under a shared memory budget to prevent OOM spikes.
 type Admission struct {
 	hostMemoryMB         int
 	totalBudgetMB        int
 	maintenanceWorkMemMB int
 	defaultWeights       map[TaskKind]int
+	maxGatewayRunsGlobal int
+	maxGatewayRunsPerOrg int
 
 	sem *semaphore.Weighted
 
-	mu           sync.Mutex
-	usedMB       int
-	activeByKind map[TaskKind]int
-	usedByKindMB map[TaskKind]int
+	mu                 sync.Mutex
+	usedMB             int
+	activeByKind       map[TaskKind]int
+	usedByKindMB       map[TaskKind]int
+	activeGatewayByOrg map[string]int
+	heapInuseFn        func() uint64
 }
 
-// NewAdmission initializes a global heavy-task memory admission controller.
+func defaultHeapInuseBytes() uint64 {
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+	return ms.HeapInuse
+}
+
+func parsePositiveEnvInt(key string, fallback int) int {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return fallback
+	}
+	if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+		return n
+	}
+	return fallback
+}
+
+// NewAdmission initializes a global memory admission controller.
 func NewAdmission(cfg Config) *Admission {
 	hostMB := cfg.HostMemoryMB
 	if hostMB <= 0 {
@@ -157,11 +212,14 @@ func NewAdmission(cfg Config) *Admission {
 	}
 
 	weights := map[TaskKind]int{
-		KindPi:       384,
-		KindDuckDB:   256,
-		KindExcelize: 256,
-		KindRefinery: 512,
-		KindHNSW:     maintMB,
+		KindPi:         384,
+		KindDuckDB:     256,
+		KindExcelize:   256,
+		KindRefinery:   512,
+		KindHNSW:       maintMB,
+		KindGatewayRun: DefaultWeightGatewayRunMB,
+		KindCompaction: DefaultWeightCompactionMB,
+		KindQJS:        DefaultWeightQJSMB,
 	}
 	for k, w := range weights {
 		if w > budgetMB {
@@ -170,8 +228,28 @@ func NewAdmission(cfg Config) *Admission {
 	}
 	for k, w := range cfg.DefaultWeights {
 		if w > 0 {
+			if w > budgetMB {
+				w = budgetMB
+			}
 			weights[k] = w
 		}
+	}
+
+	maxGlobal := cfg.MaxGatewayRunsGlobal
+	if maxGlobal <= 0 {
+		maxGlobal = parsePositiveEnvInt("FDBASE_MAX_CONCURRENT_GATEWAY_RUNS", MaxConcurrentGatewayRunsGlobal)
+	}
+	maxPerOrg := cfg.MaxGatewayRunsPerOrg
+	if maxPerOrg <= 0 {
+		maxPerOrg = parsePositiveEnvInt("FDBASE_MAX_CONCURRENT_GATEWAY_RUNS_PER_ORG", MaxConcurrentGatewayRunsPerOrg)
+	}
+	if maxPerOrg > maxGlobal {
+		maxPerOrg = maxGlobal
+	}
+
+	heapFn := cfg.HeapInuseReader
+	if heapFn == nil {
+		heapFn = defaultHeapInuseBytes
 	}
 
 	return &Admission{
@@ -179,10 +257,106 @@ func NewAdmission(cfg Config) *Admission {
 		totalBudgetMB:        budgetMB,
 		maintenanceWorkMemMB: maintMB,
 		defaultWeights:       weights,
+		maxGatewayRunsGlobal: maxGlobal,
+		maxGatewayRunsPerOrg: maxPerOrg,
 		sem:                  semaphore.NewWeighted(int64(budgetMB)),
 		activeByKind:         make(map[TaskKind]int),
 		usedByKindMB:         make(map[TaskKind]int),
+		activeGatewayByOrg:   make(map[string]int),
+		heapInuseFn:          heapFn,
 	}
+}
+
+// SetHeapInuseReader overrides the HeapInuse reader (primarily for deterministic watermark tests).
+func (a *Admission) SetHeapInuseReader(fn func() uint64) {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	if fn == nil {
+		a.heapInuseFn = defaultHeapInuseBytes
+	} else {
+		a.heapInuseFn = fn
+	}
+	a.mu.Unlock()
+}
+
+// CurrentWatermark inspects current Go heap usage against SoftHeapWatermarkBytes (320 MiB)
+// and HardHeapWatermarkBytes (360 MiB).
+func (a *Admission) CurrentWatermark() WatermarkLevel {
+	fn := defaultHeapInuseBytes
+	if a != nil {
+		a.mu.Lock()
+		if a.heapInuseFn != nil {
+			fn = a.heapInuseFn
+		}
+		a.mu.Unlock()
+	}
+	inuse := fn()
+	switch {
+	case inuse >= HardHeapWatermarkBytes:
+		return WatermarkHard
+	case inuse >= SoftHeapWatermarkBytes:
+		return WatermarkSoft
+	default:
+		return WatermarkNormal
+	}
+}
+
+// TryAcquireGatewayRun performs non-blocking admission for a pure-Go GatewayRunner turn:
+//  1. Fast-fails with ErrMemoryHighWatermark when CurrentWatermark() == WatermarkHard (>= 360 MiB).
+//  2. Enforces global (50) and per-org (15) concurrent gateway_run caps (ErrGatewayRunLimitExceeded).
+//  3. Non-blockingly acquires DefaultWeightGatewayRunMB (2 MiB) from the shared budget semaphore.
+//  4. Returns an idempotent release closure safe for multiple invocations.
+func (a *Admission) TryAcquireGatewayRun(orgID string) (func(), error) {
+	if a == nil {
+		return func() {}, nil
+	}
+	if a.CurrentWatermark() == WatermarkHard {
+		return nil, ErrMemoryHighWatermark
+	}
+	w, err := a.resolveWeight(KindGatewayRun, 0)
+	if err != nil {
+		return nil, err
+	}
+	orgKey := strings.TrimSpace(orgID)
+
+	a.mu.Lock()
+	if a.activeByKind[KindGatewayRun] >= a.maxGatewayRunsGlobal {
+		a.mu.Unlock()
+		return nil, fmt.Errorf("%w: global active gateway runs reached %d", ErrGatewayRunLimitExceeded, a.maxGatewayRunsGlobal)
+	}
+	if orgKey != "" && a.activeGatewayByOrg[orgKey] >= a.maxGatewayRunsPerOrg {
+		a.mu.Unlock()
+		return nil, fmt.Errorf("%w: org %s active gateway runs reached %d", ErrGatewayRunLimitExceeded, orgKey, a.maxGatewayRunsPerOrg)
+	}
+	if !a.sem.TryAcquire(int64(w)) {
+		a.mu.Unlock()
+		return nil, fmt.Errorf("%w: shared memory budget exhausted", ErrGatewayRunLimitExceeded)
+	}
+	a.usedMB += w
+	a.activeByKind[KindGatewayRun]++
+	a.usedByKindMB[KindGatewayRun] += w
+	if orgKey != "" {
+		a.activeGatewayByOrg[orgKey]++
+	}
+	a.mu.Unlock()
+
+	var once sync.Once
+	release := func() {
+		once.Do(func() {
+			a.mu.Lock()
+			if orgKey != "" {
+				a.activeGatewayByOrg[orgKey]--
+				if a.activeGatewayByOrg[orgKey] <= 0 {
+					delete(a.activeGatewayByOrg, orgKey)
+				}
+			}
+			a.mu.Unlock()
+			a.releaseInternal(KindGatewayRun, w)
+		})
+	}
+	return release, nil
 }
 
 // ComputeMaintenanceWorkMemMB calculates PostgreSQL HNSW maintenance_work_mem (in MB)
@@ -328,12 +502,19 @@ func (a *Admission) DefaultWeightMB(kind TaskKind) int {
 // Acquire blocks until weightMB of budget is available for kind or ctx is canceled.
 // When weightMB <= 0, the configured default weight for kind is used.
 func (a *Admission) Acquire(ctx context.Context, kind TaskKind, weightMB int) (*Lease, error) {
+	if (kind == KindQJS || kind == KindGatewayRun) && a.CurrentWatermark() == WatermarkHard {
+		return nil, ErrMemoryHighWatermark
+	}
 	w, err := a.resolveWeight(kind, weightMB)
 	if err != nil {
 		return nil, err
 	}
 	if err := a.sem.Acquire(ctx, int64(w)); err != nil {
 		return nil, err
+	}
+	if (kind == KindQJS || kind == KindGatewayRun) && a.CurrentWatermark() == WatermarkHard {
+		a.sem.Release(int64(w))
+		return nil, ErrMemoryHighWatermark
 	}
 	a.recordAcquire(kind, w)
 	return &Lease{
@@ -346,6 +527,9 @@ func (a *Admission) Acquire(ctx context.Context, kind TaskKind, weightMB int) (*
 
 // TryAcquire attempts to acquire weightMB without blocking.
 func (a *Admission) TryAcquire(kind TaskKind, weightMB int) (*Lease, bool, error) {
+	if (kind == KindQJS || kind == KindGatewayRun) && a.CurrentWatermark() == WatermarkHard {
+		return nil, false, ErrMemoryHighWatermark
+	}
 	w, err := a.resolveWeight(kind, weightMB)
 	if err != nil {
 		return nil, false, err
@@ -371,6 +555,8 @@ func (a *Admission) Release(lease *Lease) {
 
 // Snapshot returns a point-in-time copy of current memory budget usage.
 func (a *Admission) Snapshot() Snapshot {
+	wm := a.CurrentWatermark()
+
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
@@ -392,6 +578,7 @@ func (a *Admission) Snapshot() Snapshot {
 		UsedMB:               a.usedMB,
 		AvailableMB:          a.totalBudgetMB - a.usedMB,
 		MaintenanceWorkMemMB: a.maintenanceWorkMemMB,
+		Watermark:            wm,
 		ActiveByKind:         active,
 		UsedByKindMB:         usedKind,
 	}
@@ -440,7 +627,8 @@ func (a *Admission) releaseInternal(kind TaskKind, weightMB int) {
 
 func isValidTaskKind(kind TaskKind) bool {
 	switch kind {
-	case KindPi, KindDuckDB, KindExcelize, KindRefinery, KindHNSW:
+	case KindPi, KindDuckDB, KindExcelize, KindRefinery, KindHNSW,
+		KindGatewayRun, KindCompaction, KindQJS:
 		return true
 	default:
 		return false

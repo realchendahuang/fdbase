@@ -102,14 +102,14 @@ func WithStaleRunTimeout(d time.Duration) ServiceOption {
 }
 
 type activeHeadlessRun struct {
-	runID   string
-	orgID   string
-	spaceID string
-	convID  string
-	cancel  context.CancelFunc
-	done    chan struct{}
-	lease   *memory.Lease
-	aborted atomic.Bool
+	runID        string
+	orgID        string
+	spaceID      string
+	convID       string
+	cancel       context.CancelFunc
+	done         chan struct{}
+	releaseLease func()
+	aborted      atomic.Bool
 
 	mu     sync.RWMutex
 	output string
@@ -434,7 +434,8 @@ func (s *Service) CreateRun(ctx context.Context, in StartRunInput) (StartRunResu
 	if !IsValidRunMode(mode) {
 		return StartRunResult{}, fmt.Errorf("%w: invalid run mode %q", ErrInvalid, mode)
 	}
-	engine := defaultIfEmpty(strings.TrimSpace(in.Engine), "pi")
+	rawEngine := strings.TrimSpace(in.Engine)
+	engine := defaultIfEmpty(rawEngine, "pi")
 	modelAlias := defaultIfEmpty(strings.TrimSpace(in.ModelAlias), "default")
 	billingMode := defaultIfEmpty(strings.TrimSpace(in.BillingMode), BillingModeBYOK)
 	if !IsValidBillingMode(billingMode) {
@@ -520,9 +521,9 @@ func (s *Service) CreateRun(ctx context.Context, in StartRunInput) (StartRunResu
 		return StartRunResult{}, fmt.Errorf("%w: no agent runner configured", ErrRunnerUnavailable)
 	}
 
-	lease, err := s.admission.Acquire(ctx, memory.KindPi, s.runMemoryWeightMB)
+	releaseLease, err := s.acquireRunAdmission(ctx, orgID, rawEngine)
 	if err != nil {
-		return StartRunResult{}, fmt.Errorf("%w: %v", ErrAdmissionDenied, err)
+		return StartRunResult{}, fmt.Errorf("%w: %w", ErrAdmissionDenied, err)
 	}
 
 	metaMap := map[string]any{"headless": true}
@@ -551,7 +552,7 @@ func (s *Service) CreateRun(ctx context.Context, in StartRunInput) (StartRunResu
 		RunnerMeta:          FormatJSON(metaMap),
 	})
 	if err != nil {
-		lease.Release()
+		releaseLease()
 		return StartRunResult{}, err
 	}
 
@@ -560,14 +561,14 @@ func (s *Service) CreateRun(ctx context.Context, in StartRunInput) (StartRunResu
 		runCtx = WithSpaceModelPolicy(runCtx, spacePolicy)
 	}
 	active := &activeHeadlessRun{
-		runID:   run.ID,
-		orgID:   orgID,
-		spaceID: spaceID,
-		convID:  convID,
-		cancel:  cancel,
-		done:    make(chan struct{}),
-		lease:   lease,
-		status:  RunStatusQueued,
+		runID:        run.ID,
+		orgID:        orgID,
+		spaceID:      spaceID,
+		convID:       convID,
+		cancel:       cancel,
+		done:         make(chan struct{}),
+		releaseLease: releaseLease,
+		status:       RunStatusQueued,
 	}
 
 	s.mu.Lock()
@@ -1039,7 +1040,9 @@ func (s *Service) executeRun(runCtx context.Context, active *activeHeadlessRun, 
 		s.mu.Unlock()
 
 		active.cancel()
-		active.lease.Release()
+		if active.releaseLease != nil {
+			active.releaseLease()
+		}
 		close(active.done)
 	}()
 
@@ -1242,6 +1245,49 @@ func (s *Service) executeRun(runCtx context.Context, active *activeHeadlessRun, 
 		AgentProfileID: req.AgentProfileID,
 		Summary:        BuildDeterministicSummary("", req.UserMessage.ContentMD, finalContent),
 	})
+}
+
+func isExternalCLIEngine(engine string) bool {
+	return engine == "pi" ||
+		engine == "pi_rpc" ||
+		strings.HasPrefix(engine, "acp:") ||
+		strings.HasPrefix(engine, "cli:")
+}
+
+func (s *Service) shouldUseGatewayRunAdmission(rawEngine string) bool {
+	if s.runMemoryWeightMB > 0 {
+		return false
+	}
+	eng := strings.ToLower(strings.TrimSpace(rawEngine))
+	if isExternalCLIEngine(eng) {
+		return false
+	}
+	if eng == "gateway" {
+		return true
+	}
+	if eng != "" {
+		return false
+	}
+	if _, isPi := s.runner.(*PiRPCRunner); isPi {
+		return false
+	}
+	if reg, isReg := s.runner.(*RunnerRegistry); isReg {
+		if _, hasGW := reg.Get("gateway"); !hasGW {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Service) acquireRunAdmission(ctx context.Context, orgID, rawEngine string) (func(), error) {
+	if s.shouldUseGatewayRunAdmission(rawEngine) {
+		return s.admission.TryAcquireGatewayRun(orgID)
+	}
+	lease, err := s.admission.Acquire(ctx, memory.KindPi, s.runMemoryWeightMB)
+	if err != nil {
+		return nil, err
+	}
+	return lease.Release, nil
 }
 
 func (s *Service) isDesktopLocalAllowedInLocalOnly(engine, billingMode, nodeSlug string) bool {

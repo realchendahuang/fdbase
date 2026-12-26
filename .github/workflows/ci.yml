@@ -40,6 +40,12 @@ jobs:
             python3 scripts/check-docs.py
           fi
 
+      - name: SPDX license & denylist gate (G-P0-04)
+        run: |
+          set -euo pipefail
+          bash scripts/check-licenses.sh --self-test
+          bash scripts/check-licenses.sh
+
       - name: Compute affected modules
         id: plan
         env:
@@ -464,6 +470,9 @@ jobs:
           cache-dependency-path: web/pnpm-lock.yaml
 
       - run: pnpm install --frozen-lockfile --prefer-offline
+
+      - name: Web full transitive SPDX license gate (G-P0-04)
+        run: bash ../scripts/check-licenses.sh
 
       - name: Parallel Typecheck/Lint & Unit Tests, then Vite Build
         run: |
