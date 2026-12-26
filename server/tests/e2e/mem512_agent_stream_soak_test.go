@@ -978,6 +978,9 @@ func Test512MB50ConcurrentStreams(t *testing.T) {
 	// 6. Drain & Post-GC Memory / Goroutine Leak Final Verification
 	httpClient.CloseIdleConnections()
 	srv.CloseClientConnections()
+	drainCtx, drainCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	_ = svc.Close(drainCtx)
+	drainCancel()
 	store.Clear()
 
 	// Wait past RunEventRing post-close retention TTL (150ms) so all closed rings are evicted.
