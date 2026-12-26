@@ -20,6 +20,7 @@ import (
 	apiagent "github.com/fdbase/fdbase/server/internal/api/agent"
 	apiapprovals "github.com/fdbase/fdbase/server/internal/api/approvals"
 	apiauth "github.com/fdbase/fdbase/server/internal/api/auth"
+	apicontext "github.com/fdbase/fdbase/server/internal/api/context"
 	apiext "github.com/fdbase/fdbase/server/internal/api/extensions"
 	apifabric "github.com/fdbase/fdbase/server/internal/api/fabric"
 	apigateway "github.com/fdbase/fdbase/server/internal/api/gateway"
@@ -293,6 +294,7 @@ func BuildControlPlaneRouter(rt ControlPlaneRuntime) (chi.Router, huma.API) {
 			OnAuthRevoked: onOpsAuthRevoked, ProbeChannels: probeChannels, ProbeASR: probeASR,
 		},
 		&apisearch.Handler{Service: searchSvc},
+		&apicontext.Handler{Auth: rt.AuthSvc, Store: rt.Store, Service: &compose.ContextRefSearchService{Auth: rt.AuthSvc, Store: rt.Store, ExtRegistry: rt.ExtRegistry, Container: rt.CordisContainer}},
 		&apimcp.Handler{Service: mcpSvc},
 		agentHandler,
 	}

@@ -210,7 +210,12 @@ export {
 } from "@/components/tone/thread-minimap";
 
 export {
+  computeHonestCompactTriggerPct,
+  resolveContextGaugeState,
   ToneTokenMeter,
+  type ContextGaugeState,
+  type ContextGaugeStateInput,
+  type HonestCompactTriggerInput,
   type ToneTokenBreakdown,
   type ToneTokenMeterProps,
 } from "@/components/tone/token-meter";
@@ -231,12 +236,72 @@ export {
 } from "@/components/tone/tool-trace";
 
 export {
+  applyCrossClientApprovalDecision,
+  canKeyboardActOnApproval,
+  createApprovalDecisionOverlayState,
+  registerIncomingApproval,
   ToneApprovalCard,
+  type ApprovalDecisionOverlayState,
+  type ApprovalTypingGuardContext,
+  type ToneApprovalApprovePayload,
+  type ToneApprovalCardProps,
+  type ToneApprovalImpactFieldDiff,
+  type ToneApprovalImpactPreview,
+  type ToneApprovalOrgMode,
   type ToneApprovalParameter,
+  type ToneApprovalResolvedRecord,
   type ToneApprovalRiskLevel,
 } from "@/components/ui/approval-card";
 
+export {
+  shouldShowApprovalStickyToast,
+  ToneApprovalStickyToast,
+  type ApprovalStickyItem,
+  type ApprovalStickyVisibilityContext,
+  type ToneApprovalStickyToastProps,
+} from "@/components/ui/approval-sticky-toast";
+
 export { ToneChatMessage } from "@/components/ui/chat-message";
+
+export {
+  mergeReturnedClarifyDraft,
+  RECOMMENDED_SUFFIXES,
+  stripRecommendedSuffix,
+  ToneClarificationCard,
+  type StrippedRecommendedLabel,
+  type ToneClarificationCardProps,
+  type ToneClarificationOption,
+  type ToneClarificationQuestion,
+} from "@/components/ui/clarification-card";
+
+export {
+  allocateDraftRefAlias,
+  ATTACHMENT_UNDO_MAX_DEPTH,
+  COMPOSER_STASH_MAX_ITEMS,
+  COMPOSER_STASH_STORAGE_KEY,
+  findComposerTokenSegments,
+  loadComposerStash,
+  materializeComposerDraft,
+  MENTION_TRIGGER_RE,
+  popComposerStash,
+  popRemovedAttachmentUndo,
+  pushComposerStash,
+  pushRemovedAttachmentUndo,
+  resolveAtomicDeleteRange,
+  saveComposerStash,
+  scanComposerTriggerAtCaret,
+  SLASH_SOURCE_PRIORITY,
+  SLASH_TRIGGER_RE,
+  sortSlashCommandsBySource,
+  unmaterializeDraftForComposer,
+  type ComposerStashItem,
+  type ComposerTokenSegment,
+  type ComposerTriggerScanResult,
+  type DraftRefToken,
+  type RemovedAttachmentUndoEntry,
+  type ToneMentionKind,
+  type ToneSlashCommandSource,
+} from "@/components/ui/composer-tokens";
 
 export {
   ToneModelSwitcher,
@@ -247,7 +312,10 @@ export {
 
 export {
   TonePromptComposer,
+  type ToneComposerFollowUpPayload,
+  type ToneComposerSubmitPayload,
   type ToneMentionChip,
+  type ToneMentionSearchResult,
   type TonePromptAttachment,
   type ToneSlashCommand,
 } from "@/components/ui/prompt-composer";

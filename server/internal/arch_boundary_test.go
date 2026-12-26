@@ -476,6 +476,7 @@ var knownL3APIPkgs = map[string]bool{
 	"channels":     true,
 	"collab":       true,
 	"connectors":   true,
+	"context":      true,
 	"devstudio":    true,
 	"gitkb":        true,
 	"kb":           true,

@@ -424,17 +424,31 @@ describe("Tone UI AI Workbench & Agent Streaming (22/22 Official Components)", (
     assert.match(trayHtml, /Prune low-priority \(1\)/);
     assert.match(trayHtml, /Compact context/);
 
+    const hiddenNormalMeter = renderToStaticMarkup(
+      React.createElement(ai.ToneTokenMeter, {
+        usedTokens: 40_000,
+        maxTokens: 128_000,
+        estimatedCostUsd: 0.042,
+        tokensPerSec: 65,
+        locale: "en",
+      }),
+    );
+    assert.equal(hiddenNormalMeter, "");
+
     const normalMeter = renderToStaticMarkup(
       React.createElement(ai.ToneTokenMeter, {
         usedTokens: 40_000,
         maxTokens: 128_000,
         estimatedCostUsd: 0.042,
+        tokensPerSec: 65,
+        alwaysVisible: true,
         locale: "en",
       }),
     );
     assert.match(normalMeter, /data-slot="tone-token-meter"/);
     assert.match(normalMeter, /data-threshold="normal"/);
     assert.match(normalMeter, /31%/);
+    assert.doesNotMatch(normalMeter, /\b\d+(?:\.\d+)?k\b|t\/s|\$/i);
 
     const warnMeter = renderToStaticMarkup(
       React.createElement(ai.ToneTokenMeter, {

@@ -1,12 +1,69 @@
 "use client";
 /* @tone-ui-primitive */
 
-import { Bot, Cpu, FileText, Paperclip, Plug, Square, Terminal, Volume2, X } from "lucide-react";
+import {
+  Archive,
+  BookOpen,
+  Bot,
+  Cpu,
+  Database,
+  FileText,
+  Layers,
+  Paperclip,
+  Plug,
+  Rows3,
+  Square,
+  Terminal,
+  Volume2,
+  X,
+} from "lucide-react";
 import { AnimatePresence, m as motion } from "motion/react";
 import * as React from "react";
-import { toneCn } from "@/lib/tone-cn";
-import type { ToneLocale } from "@/lib/tone-format";
+import { ToneBadge } from "@/components/ui/badge";
+import { ToneButton } from "@/components/ui/button";
+import {
+  COMPOSER_UI_COPY,
+  filterAndSortSlashCommands,
+  findComposerTokenSegments,
+  getSlashSourceLabel,
+  hasNonEmptySelection,
+  hasOpenExternalDialog,
+  isComposerStashShortcut,
+  isComposerUndoShortcut,
+  isEditableOrDialogElement,
+  loadComposerStash,
+  matchComposerListNavKey,
+  materializeComposerDraft,
+  mergeMentionCandidates,
+  normalizeMentionSearchResult,
+  popComposerStash,
+  popRemovedAttachmentUndo,
+  pruneOrphanedDraftRefTokens,
+  pushComposerStash,
+  pushRemovedAttachmentUndo,
+  resolveAtomicDeleteRange,
+  resolveMentionInsertion,
+  scanComposerTriggerAtCaret,
+  type ComposerStashItem,
+  type DraftRefToken,
+  type RemovedAttachmentUndoEntry,
+  type ToneComposerFollowUpPayload,
+  type ToneComposerSubmitPayload,
+  type ToneMentionChip,
+  type ToneMentionKind,
+  type ToneMentionSearchResult,
+  type TonePromptAttachment,
+  type TonePromptComposerProps,
+  type ToneSlashCommand,
+  type ToneSlashCommandSource,
+} from "@/components/ui/composer-tokens";
 import { TONE_ICON_STROKE, ToneFileIcon, ToneIconSend } from "@/components/ui/icons";
+import { ToneModelSwitcher } from "@/components/ui/model-switcher";
+import { ToneCollapse } from "@/components/ui/presence";
+import { ToneProgressRing } from "@/components/ui/progress-ring";
+import { useImeGuard } from "@/components/ui/use-ime-guard";
+import { useStopSendCoyoteGuard } from "@/components/ui/use-stop-send-coyote-guard";
+import { toneCn } from "@/lib/tone-cn";
 import {
   resolveToneTransition,
   TONE_DURATIONS,
@@ -21,130 +78,90 @@ import {
   useToneLocale,
   useToneMotionMode,
 } from "@/lib/tone-runtime";
+import { MENTION_DEBOUNCE_MS } from "@/lib/tone-ux-timings";
 import { useToneVisualViewport } from "@/lib/tone-visual-viewport";
-import { ToneBadge } from "@/components/ui/badge";
-import { ToneButton } from "@/components/ui/button";
-import {
-  ToneModelSwitcher,
-  type ToneModelOption,
-  type ToneModelParams,
-} from "@/components/ui/model-switcher";
-import { ToneCollapse } from "@/components/ui/presence";
-import { ToneProgressRing } from "@/components/ui/progress-ring";
-import { useImeGuard } from "@/components/ui/use-ime-guard";
-import { useStopSendCoyoteGuard } from "@/components/ui/use-stop-send-coyote-guard";
 
-export interface ToneMentionChip {
-  id: string;
-  label: string;
-  kind: "file" | "skill" | "command" | "plugin" | "agent";
-}
+export type {
+  DraftRefToken,
+  ToneComposerFollowUpPayload,
+  ToneComposerSubmitPayload,
+  ToneMentionChip,
+  ToneMentionKind,
+  ToneMentionSearchResult,
+  TonePromptAttachment,
+  TonePromptComposerProps,
+  ToneSlashCommand,
+  ToneSlashCommandSource,
+};
 
-export interface TonePromptAttachment {
-  id: string;
-  name: string;
-  kind?: "image" | "file" | "audio";
-  previewUrl?: string;
-  size?: string;
-}
-
-export interface ToneSlashCommand {
-  id: string;
-  command: string;
-  label: string;
-  description?: string;
-  group?: string;
-  icon?: React.ReactNode;
-}
-
-export function TonePromptComposer({
-  value,
-  onChange,
-  onSubmit,
-  onStop,
-  streaming = false,
-  placeholder,
-  mentions = [],
-  onRemoveMention,
-  attachments = [],
-  onAddAttachment,
-  onFilesAdded,
-  onPasteFiles,
-  accept,
-  onRemoveAttachment,
-  slashCommands = [],
-  mentionCandidates = [],
-  onSelectSlashCommand,
-  onSelectMention,
-  onEditLastMessage,
-  models,
-  model,
-  onModelChange,
-  modelParams,
-  onModelParamsChange,
-  contextPercent,
-  contextLabel,
-  showContext = true,
-  toolbarLeading,
-  toolbarTrailing,
-  statusSlot,
-  stickyKeyboard = true,
-  threadId,
-  onTypingActivity,
-  now,
-  locale: localeProp,
-  className = "",
-}: {
-  value: string;
-  onChange: (val: string) => void;
-  onSubmit: () => void;
-  onStop?: () => void;
-  streaming?: boolean;
-  placeholder?: string;
-  mentions?: ReadonlyArray<ToneMentionChip>;
-  onRemoveMention?: (id: string) => void;
-  attachments?: ReadonlyArray<TonePromptAttachment>;
-  onAddAttachment?: () => void;
-  /** Optional handler invoked for dropped, pasted, or file-picker selected files. */
-  onFilesAdded?: (files: File[]) => void;
-  /** Backwards-compatible alias for pasted files. */
-  onPasteFiles?: (files: File[]) => void;
-  /** Optional `accept` attribute for the built-in hidden `<input type="file">`. */
-  accept?: string;
-  onRemoveAttachment?: (id: string) => void;
-  slashCommands?: ReadonlyArray<ToneSlashCommand>;
-  mentionCandidates?: ReadonlyArray<ToneMentionChip>;
-  onSelectSlashCommand?: (command: ToneSlashCommand) => void;
-  onSelectMention?: (mention: ToneMentionChip) => void;
-  /** Called when pressing ArrowUp in an empty composer to recall the last sent user prompt. */
-  onEditLastMessage?: () => void;
-  models?: ReadonlyArray<ToneModelOption>;
-  model?: string;
-  onModelChange?: (m: string) => void;
-  modelParams?: ToneModelParams;
-  onModelParamsChange?: (next: ToneModelParams) => void;
-  /** Optional context window usage percentage (0–100). Hidden when omitted. */
-  contextPercent?: number;
-  contextLabel?: string;
-  showContext?: boolean;
-  /** Optional compact controls placed after the attachment button and before the model switcher. */
-  toolbarLeading?: React.ReactNode;
-  /** Optional compact controls placed after the model switcher inside the composer toolbar. */
-  toolbarTrailing?: React.ReactNode;
-  /** Optional subtle status indicator placed next to the submit button. */
-  statusSlot?: React.ReactNode;
-  stickyKeyboard?: boolean;
-  /** Optional active thread identifier for isolating Stop->Send coyote windows across threads. */
-  threadId?: string;
-  /** Optional callback fired on composer typing activity to arm approval typing guards. */
-  onTypingActivity?: () => void;
-  /** Optional clock override for deterministic timing tests. */
-  now?: () => number;
-  locale?: ToneLocale;
+type MentionIconComponent = React.ComponentType<{
+  size?: number;
+  strokeWidth?: number;
+  absoluteStrokeWidth?: boolean;
+  "aria-hidden"?: boolean | "true" | "false";
   className?: string;
-}) {
-  const locale = useToneLocale(localeProp);
+}>;
+
+const MENTION_KIND_ICONS: Record<ToneMentionKind, MentionIconComponent> = {
+  file: FileText,
+  kb_doc: BookOpen,
+  table: Database,
+  table_record: Rows3,
+  ontology_type: Layers,
+  ontology_obj: Layers,
+  skill: Cpu,
+  command: Terminal,
+  plugin: Plug,
+  agent: Bot,
+};
+
+const MENU_OPT_CLS =
+  "flex w-full cursor-pointer items-center justify-between gap-2 rounded-[var(--tone-radius-md)] px-2.5 py-1.5 text-start transition-colors duration-[var(--tone-dur-micro)] ease-[var(--tone-ease-out)] [@media(hover:none),(pointer:coarse)]:min-h-[44px]";
+const MENU_OPT_IDLE = "text-[var(--tone-ink-secondary)] hover:bg-[var(--tone-bg-hover)]";
+
+function renderMentionKindIcon(kind: ToneMentionKind) {
+  const IconComp = MENTION_KIND_ICONS[kind] ?? Terminal;
+  return (
+    <IconComp
+      size={12}
+      strokeWidth={TONE_ICON_STROKE}
+      absoluteStrokeWidth
+      aria-hidden="true"
+      className="shrink-0 text-[var(--tone-ink-muted)]"
+    />
+  );
+}
+
+export function TonePromptComposer(props: TonePromptComposerProps) {
+  const {
+    value,
+    onChange,
+    onSubmit,
+    onSubmitPayload,
+    onSteer,
+    onQueue,
+    onStop,
+    streaming = false,
+    mentions = [],
+    refTokens,
+    onRefTokensChange,
+    attachments = [],
+    onFilesAdded,
+    onPasteFiles,
+    slashCommands = [],
+    mentionCandidates = [],
+    onSearchMentions,
+    channelVisibility,
+    enableTypeToFocus = false,
+    showContext = true,
+    stickyKeyboard = true,
+    threadId,
+    now,
+  } = props;
+  const locale = useToneLocale(props.locale);
   const isZh = locale === "zh" || locale === "zh-tw";
+  const lang: "zh" | "en" = isZh ? "zh" : "en";
+  const copy = COMPOSER_UI_COPY[lang];
   const motionMode = useToneMotionMode();
   const reduced = motionMode !== "normal";
   const { keyboardInset } = useToneVisualViewport({ enabled: stickyKeyboard });
@@ -152,158 +169,479 @@ export function TonePromptComposer({
   const coyoteGuard = useStopSendCoyoteGuard({ streaming, threadId, now });
   const composerId = React.useId();
   const listboxId = `${composerId}-menu`;
+  const stashListboxId = `${composerId}-stash-menu`;
   const textareaRef = React.useRef<HTMLTextAreaElement | null>(null);
+  const mirrorRef = React.useRef<HTMLDivElement | null>(null);
   const fileInputRef = React.useRef<HTMLInputElement | null>(null);
+
   const [caretPos, setCaretPos] = React.useState(value.length);
   const [menuDismissedAt, setMenuDismissedAt] = React.useState<string | null>(null);
   const [activeMenuIdx, setActiveMenuIdx] = React.useState(0);
   const [isDragOver, setIsDragOver] = React.useState(false);
+
+  const [internalRefTokens, setInternalRefTokens] = React.useState<DraftRefToken[]>([]);
+  const activeRefTokens = refTokens ?? internalRefTokens;
+  const updateRefTokens = React.useCallback(
+    (next: DraftRefToken[]) => {
+      if (refTokens === undefined) setInternalRefTokens(next);
+      onRefTokensChange?.(next);
+    },
+    [refTokens, onRefTokensChange],
+  );
+
+  const [compositionTick, setCompositionTick] = React.useState(0);
+  const [remoteMentions, setRemoteMentions] = React.useState<ReadonlyArray<ToneMentionChip>>([]);
+  const [remoteVisibilityScope, setRemoteVisibilityScope] = React.useState<
+    "space_public" | "caller_private" | undefined
+  >(undefined);
+  const [remoteVisibilityNotice, setRemoteVisibilityNotice] = React.useState<string | undefined>(
+    undefined,
+  );
+  const [remoteSearchLoading, setRemoteSearchLoading] = React.useState(false);
+  const remoteAbortRef = React.useRef<AbortController | null>(null);
+
+  const [attachmentUndoStack, setAttachmentUndoStack] = React.useState<
+    RemovedAttachmentUndoEntry<TonePromptAttachment>[]
+  >([]);
+
+  const resolvedStashScope = props.stashScopeKey ?? threadId ?? "default";
+  const [stashItems, setStashItems] = React.useState<ComposerStashItem[]>([]);
+  const [stashPickerOpen, setStashPickerOpen] = React.useState(false);
+  const [activeStashIdx, setActiveStashIdx] = React.useState(0);
+
+  React.useEffect(() => {
+    setStashItems(loadComposerStash(resolvedStashScope));
+    setStashPickerOpen(false);
+    setActiveStashIdx(0);
+  }, [resolvedStashScope]);
+
   const clampedCtx =
-    contextPercent !== undefined && Number.isFinite(contextPercent)
-      ? Math.min(100, Math.max(0, contextPercent))
+    props.contextPercent !== undefined && Number.isFinite(props.contextPercent)
+      ? Math.min(100, Math.max(0, props.contextPercent))
       : null;
-  const resolvedPlaceholder =
-    placeholder ??
-    (isZh ? "输入任务、/ 命令或 @ 引用文件..." : "Ask, type / command, or @mention...");
+
+  const canUseGhostSuggestion = Boolean(
+    props.ghostSuggestion?.trim() &&
+    !value &&
+    !streaming &&
+    attachments.length === 0 &&
+    mentions.length === 0 &&
+    activeRefTokens.length === 0 &&
+    !props.isEditing,
+  );
+
+  const resolvedPlaceholder = canUseGhostSuggestion
+    ? `${props.ghostSuggestion}   Tab ⇥`
+    : (props.placeholder ?? copy.placeholder);
 
   useIsomorphicLayoutEffect(() => {
     const el = textareaRef.current;
     if (!el) return;
     el.style.height = "auto";
     el.style.height = `${Math.min(Math.max(el.scrollHeight, 44), 200)}px`;
+    if (mirrorRef.current) {
+      mirrorRef.current.scrollTop = el.scrollTop;
+      mirrorRef.current.scrollLeft = el.scrollLeft;
+    }
   }, [value]);
 
-  const activeTrigger = React.useMemo(() => {
+  const tokenSegments = React.useMemo(
+    () => findComposerTokenSegments(value, activeRefTokens),
+    [value, activeRefTokens],
+  );
+
+  const scannedTrigger = React.useMemo(() => {
     const clampedCaret = Math.min(caretPos, value.length);
-    const before = value.slice(0, clampedCaret);
-    const match = before.match(/(?:^|\s)([/@])([^\s/@]*)$/);
-    if (!match) return null;
-    const triggerChar = match[1] as "/" | "@";
-    const queryText = match[2] ?? "";
-    const tokenStart = clampedCaret - queryText.length - 1;
-    const key = `${tokenStart}:${triggerChar}${queryText}`;
-    if (menuDismissedAt === key) return null;
-    if (triggerChar === "/" && slashCommands.length > 0) {
-      const q = queryText.toLowerCase();
-      const items = slashCommands.filter(
-        (cmd) =>
-          cmd.command.toLowerCase().includes(q) ||
-          cmd.label.toLowerCase().includes(q) ||
-          (cmd.description ?? "").toLowerCase().includes(q),
-      );
-      if (items.length === 0) return null;
-      return { kind: "slash" as const, tokenStart, tokenEnd: clampedCaret, key, items };
+    const scanned = scanComposerTriggerAtCaret(value, clampedCaret);
+    if (!scanned) return null;
+    const key = `${scanned.tokenStart}:${scanned.triggerChar}${scanned.rawQuery}`;
+    return menuDismissedAt === key ? null : { ...scanned, key };
+  }, [caretPos, value, menuDismissedAt]);
+
+  const mentionScanKey =
+    scannedTrigger?.kind === "mention"
+      ? `${scannedTrigger.prefixKind ?? ""}:${scannedTrigger.query}:${channelVisibility ?? ""}`
+      : null;
+  const mentionQuery = scannedTrigger?.kind === "mention" ? scannedTrigger.query : "";
+  const mentionPrefixKind =
+    scannedTrigger?.kind === "mention" ? scannedTrigger.prefixKind : undefined;
+  const isImeComposingNow = imeGuard.isComposingNow;
+
+  React.useEffect(() => {
+    if (!onSearchMentions || mentionScanKey === null) {
+      remoteAbortRef.current?.abort();
+      remoteAbortRef.current = null;
+      setRemoteMentions((prev) => (prev.length === 0 ? prev : []));
+      setRemoteVisibilityScope((prev) => (prev === undefined ? prev : undefined));
+      setRemoteVisibilityNotice((prev) => (prev === undefined ? prev : undefined));
+      setRemoteSearchLoading((prev) => (prev ? false : prev));
+      return;
     }
-    if (triggerChar === "@" && mentionCandidates.length > 0) {
-      const q = queryText.toLowerCase();
-      const items = mentionCandidates.filter(
-        (m) => m.label.toLowerCase().includes(q) || m.kind.toLowerCase().includes(q),
-      );
+    if (isImeComposingNow()) return;
+
+    let cancelled = false;
+    setRemoteSearchLoading(true);
+    const timer = window.setTimeout(() => {
+      if (cancelled || isImeComposingNow()) return;
+      remoteAbortRef.current?.abort();
+      const controller = new AbortController();
+      remoteAbortRef.current = controller;
+
+      void Promise.resolve(
+        onSearchMentions(mentionQuery, {
+          kind: mentionPrefixKind,
+          signal: controller.signal,
+          channelVisibility,
+        }),
+      )
+        .then((res) => {
+          if (cancelled || controller.signal.aborted) return;
+          const norm = normalizeMentionSearchResult(res);
+          setRemoteMentions(norm.items);
+          setRemoteVisibilityScope(norm.visibilityScope);
+          setRemoteVisibilityNotice(norm.visibilityNotice);
+        })
+        .catch(() => {
+          if (!cancelled && !controller.signal.aborted) setRemoteMentions([]);
+        })
+        .finally(() => {
+          if (!cancelled && !controller.signal.aborted) setRemoteSearchLoading(false);
+        });
+    }, MENTION_DEBOUNCE_MS);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+      remoteAbortRef.current?.abort();
+      remoteAbortRef.current = null;
+    };
+  }, [
+    onSearchMentions,
+    mentionScanKey,
+    mentionQuery,
+    mentionPrefixKind,
+    channelVisibility,
+    compositionTick,
+    isImeComposingNow,
+  ]);
+
+  const activeTrigger = React.useMemo(() => {
+    if (!scannedTrigger) return null;
+    if (scannedTrigger.kind === "slash" && slashCommands.length > 0) {
+      const items = filterAndSortSlashCommands(slashCommands, scannedTrigger.query);
       if (items.length === 0) return null;
-      return { kind: "mention" as const, tokenStart, tokenEnd: clampedCaret, key, items };
+      return {
+        kind: "slash" as const,
+        tokenStart: scannedTrigger.tokenStart,
+        tokenEnd: scannedTrigger.tokenEnd,
+        key: scannedTrigger.key,
+        items,
+      };
+    }
+    if (scannedTrigger.kind === "mention") {
+      const items = mergeMentionCandidates(
+        remoteMentions,
+        mentionCandidates,
+        scannedTrigger.query,
+        scannedTrigger.prefixKind,
+      );
+      const showPublicBanner =
+        channelVisibility === "public" || remoteVisibilityScope === "space_public";
+      if (items.length === 0 && !remoteSearchLoading && !showPublicBanner) return null;
+      return {
+        kind: "mention" as const,
+        tokenStart: scannedTrigger.tokenStart,
+        tokenEnd: scannedTrigger.tokenEnd,
+        key: scannedTrigger.key,
+        items,
+        showPublicBanner,
+        visibilityNotice: remoteVisibilityNotice,
+      };
     }
     return null;
-  }, [caretPos, value, menuDismissedAt, slashCommands, mentionCandidates]);
+  }, [
+    scannedTrigger,
+    slashCommands,
+    mentionCandidates,
+    remoteMentions,
+    channelVisibility,
+    remoteVisibilityScope,
+    remoteVisibilityNotice,
+    remoteSearchLoading,
+  ]);
 
   React.useEffect(() => {
     setActiveMenuIdx(0);
   }, [activeTrigger?.key]);
 
+  const dispatchSubmit = React.useCallback(
+    (mode: "send" | "steer" | "queue") => {
+      const base = { rawText: value, ...materializeComposerDraft(value, activeRefTokens) };
+      if (mode === "steer") onSteer?.(base);
+      else if (mode === "queue") onQueue?.(base);
+      onSubmitPayload?.({ ...base, mode });
+      if (mode === "send") onSubmit();
+    },
+    [value, activeRefTokens, onSteer, onQueue, onSubmitPayload, onSubmit],
+  );
+
   const commitTriggerSelection = (index: number) => {
     if (!activeTrigger) return;
-    const before = value.slice(0, activeTrigger.tokenStart);
-    const after = value.slice(activeTrigger.tokenEnd);
     if (activeTrigger.kind === "slash") {
       const cmd = activeTrigger.items[index];
       if (!cmd) return;
-      const inserted = onSelectSlashCommand ? "" : `/${cmd.command} `;
-      const nextVal = `${before}${inserted}${after}`;
-      onChange(nextVal);
+      const inserted = props.onSelectSlashCommand ? "" : `/${cmd.command} `;
+      const before = value.slice(0, activeTrigger.tokenStart);
+      onChange(`${before}${inserted}${value.slice(activeTrigger.tokenEnd)}`);
       setCaretPos(before.length + inserted.length);
-      onSelectSlashCommand?.(cmd);
+      props.onSelectSlashCommand?.(cmd);
     } else {
       const mention = activeTrigger.items[index];
       if (!mention) return;
-      const inserted = onSelectMention ? "" : `@${mention.label} `;
-      const nextVal = `${before}${inserted}${after}`;
-      onChange(nextVal);
-      setCaretPos(before.length + inserted.length);
-      onSelectMention?.(mention);
+      const ins = resolveMentionInsertion(
+        value,
+        activeTrigger.tokenStart,
+        activeTrigger.tokenEnd,
+        mention,
+        activeRefTokens,
+        Boolean(props.onSelectMention),
+      );
+      if (ins.nextTokens) updateRefTokens(ins.nextTokens);
+      onChange(ins.nextValue);
+      setCaretPos(ins.nextCaret);
+      props.onSelectMention?.(mention);
+      window.requestAnimationFrame(() => {
+        const el = textareaRef.current;
+        if (!el) return;
+        el.focus();
+        if (ins.focusCaret) el.setSelectionRange(ins.nextCaret, ins.nextCaret);
+      });
     }
     setMenuDismissedAt(null);
-    window.requestAnimationFrame(() => textareaRef.current?.focus());
   };
 
-  const renderMentionKindIcon = (kind: ToneMentionChip["kind"]) => {
-    const IconComp =
-      kind === "file"
-        ? FileText
-        : kind === "skill"
-          ? Cpu
-          : kind === "plugin"
-            ? Plug
-            : kind === "agent"
-              ? Bot
-              : Terminal;
-    return (
-      <IconComp
-        size={12}
-        strokeWidth={TONE_ICON_STROKE}
-        absoluteStrokeWidth
-        aria-hidden="true"
-        className="shrink-0 text-[var(--tone-ink-muted)]"
-      />
-    );
-  };
+  const restoreStashAt = React.useCallback(
+    (index: number) => {
+      const result = popComposerStash(index, resolvedStashScope);
+      if (!result) return;
+      setStashItems(result.remaining);
+      setStashPickerOpen(false);
+      onChange(result.item.text);
+      updateRefTokens(result.item.refTokens);
+      const nextCaret = result.item.text.length;
+      setCaretPos(nextCaret);
+      window.requestAnimationFrame(() => {
+        const el = textareaRef.current;
+        if (!el) return;
+        el.focus();
+        el.setSelectionRange(nextCaret, nextCaret);
+      });
+    },
+    [resolvedStashScope, onChange, updateRefTokens],
+  );
 
-  const dismissActiveTrigger = React.useCallback(() => {
+  const handleStashAction = React.useCallback(() => {
+    if (value.trim().length > 0) {
+      const next = pushComposerStash(
+        { text: value, refTokens: [...activeRefTokens], createdAt: (now ?? Date.now)() },
+        resolvedStashScope,
+      );
+      setStashItems(next);
+      setStashPickerOpen(false);
+      onChange("");
+      updateRefTokens([]);
+      setCaretPos(0);
+      return;
+    }
+    if (stashItems.length === 1) {
+      restoreStashAt(0);
+    } else if (stashItems.length > 1) {
+      setStashPickerOpen((prev) => !prev);
+      setActiveStashIdx(0);
+    }
+  }, [
+    value,
+    activeRefTokens,
+    now,
+    resolvedStashScope,
+    onChange,
+    updateRefTokens,
+    stashItems.length,
+    restoreStashAt,
+  ]);
+
+  const dismissFloatingOverlay = React.useCallback(() => {
     if (activeTrigger) setMenuDismissedAt(activeTrigger.key);
-  }, [activeTrigger]);
+    if (stashPickerOpen) setStashPickerOpen(false);
+  }, [activeTrigger, stashPickerOpen]);
 
-  useModalStack(Boolean(activeTrigger), dismissActiveTrigger, "floating");
+  useModalStack(Boolean(activeTrigger || stashPickerOpen), dismissFloatingOverlay, "floating");
 
-  const activeOptionId = activeTrigger ? `${listboxId}-opt-${activeMenuIdx}` : undefined;
+  const activeOptionId = activeTrigger
+    ? `${listboxId}-opt-${activeMenuIdx}`
+    : stashPickerOpen
+      ? `${stashListboxId}-opt-${activeStashIdx}`
+      : undefined;
   const canSend = streaming ? Boolean(onStop) : value.trim().length > 0 || attachments.length > 0;
-  const canAttach = Boolean(onAddAttachment || onFilesAdded);
+  const canAttach = Boolean(props.onAddAttachment || onFilesAdded);
+  const canUseStash = value.trim().length > 0 || stashItems.length > 0;
 
   const emitFiles = React.useCallback(
     (list: FileList | null | undefined) => {
-      if (!onFilesAdded || !list || list.length === 0) return;
-      onFilesAdded(Array.from(list));
+      if (onFilesAdded && list && list.length > 0) onFilesAdded(Array.from(list));
     },
     [onFilesAdded],
   );
+
+  React.useEffect(() => {
+    if (!enableTypeToFocus) return;
+    const getTarget = () => {
+      const el = textareaRef.current;
+      if (
+        !el ||
+        el.disabled ||
+        isEditableOrDialogElement(document.activeElement, el) ||
+        hasOpenExternalDialog(el) ||
+        hasNonEmptySelection()
+      )
+        return null;
+      return el;
+    };
+    const onKey = (e: KeyboardEvent) => {
+      const el = getTarget();
+      if (!el || e.ctrlKey || e.metaKey || e.altKey || e.key.length !== 1) return;
+      if (!e.isComposing && e.keyCode !== 229) el.focus();
+    };
+    const onPaste = (e: ClipboardEvent) => {
+      const el = getTarget();
+      if (!el) return;
+      const files = e.clipboardData?.files;
+      if (files && files.length > 0 && (onFilesAdded || onPasteFiles)) {
+        e.preventDefault();
+        el.focus();
+        (onPasteFiles ?? onFilesAdded)?.(Array.from(files));
+        return;
+      }
+      const text = e.clipboardData?.getData("text/plain");
+      if (!text) return;
+      e.preventDefault();
+      el.focus();
+      const nextVal = `${value}${text}`;
+      onChange(nextVal);
+      setCaretPos(nextVal.length);
+      window.requestAnimationFrame(() => el.setSelectionRange(nextVal.length, nextVal.length));
+    };
+    window.addEventListener("keydown", onKey);
+    window.addEventListener("paste", onPaste);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("paste", onPaste);
+    };
+  }, [enableTypeToFocus, onFilesAdded, onPasteFiles, onChange, value]);
+
+  const handleRemoveAttachmentClick = (att: TonePromptAttachment, idx: number) => {
+    if (!props.onRemoveAttachment) return;
+    setAttachmentUndoStack((prev) =>
+      pushRemovedAttachmentUndo(prev, {
+        attachment: att,
+        index: idx,
+        draftTextSnapshot: value,
+        removedAt: (now ?? Date.now)(),
+      }),
+    );
+    props.onRemoveAttachment(att.id);
+  };
+
+  const renderMirrorContent = () => {
+    if (!value) return null;
+    if (tokenSegments.length === 0) return value.endsWith("\n") ? `${value}\u200b` : value;
+    const parts: React.ReactNode[] = [];
+    let cursor = 0;
+    for (const seg of tokenSegments) {
+      if (seg.start > cursor) {
+        parts.push(
+          <React.Fragment key={`txt-${cursor}`}>{value.slice(cursor, seg.start)}</React.Fragment>,
+        );
+      }
+      parts.push(
+        <span
+          key={`tok-${seg.start}-${seg.end}`}
+          data-slot="composer-token-pill"
+          data-token-type={seg.type}
+          className="rounded-[var(--tone-radius-sm)] bg-[var(--tone-bg-subtle)] text-transparent ring-1 ring-[var(--tone-border)]"
+        >
+          {value.slice(seg.start, seg.end)}
+        </span>,
+      );
+      cursor = seg.end;
+    }
+    if (cursor < value.length) {
+      const tail = value.slice(cursor);
+      parts.push(
+        <React.Fragment key={`txt-${cursor}`}>
+          {tail.endsWith("\n") ? `${tail}\u200b` : tail}
+        </React.Fragment>,
+      );
+    }
+    return parts;
+  };
+
+  const fadeScale = (scale: number, y = 0, exitY = 0) => ({
+    initial: reduced ? { opacity: 0 } : { opacity: 0, scale, ...(y ? { y } : {}) },
+    animate: { opacity: 1, scale: 1, ...(y ? { y: 0 } : {}) },
+    exit: reduced ? { opacity: 0 } : { opacity: 0, scale, ...(exitY ? { y: exitY } : {}) },
+  });
+  const floatingMotion = {
+    ...fadeScale(0.98, 6, 4),
+    transition: resolveToneTransition(
+      { ...TONE_SPRING_SNAPPY, opacity: { duration: TONE_DURATIONS.control, ease: TONE_EASE_OUT } },
+      motionMode,
+    ),
+  };
+  const chipMotion = {
+    layout: (reduced ? false : "position") as false | "position",
+    ...fadeScale(0.9),
+    transition: resolveToneTransition(TONE_SPRING_SNAPPY, motionMode),
+  };
+  const sendIconMotion = {
+    ...fadeScale(0.78),
+    transition: resolveToneTransition(
+      { duration: TONE_DURATIONS.micro, ease: TONE_EASE_OUT },
+      motionMode,
+    ),
+  };
+
+  const contextTitle =
+    clampedCtx !== null
+      ? props.contextLabel
+        ? `${props.contextLabel} ${clampedCtx}%`
+        : isZh
+          ? `上下文 ${clampedCtx}%`
+          : `Context ${clampedCtx}%`
+      : "";
+
+  const dragProps = onFilesAdded
+    ? {
+        onDragOver: (e: React.DragEvent) => {
+          e.preventDefault();
+          if (!isDragOver) setIsDragOver(true);
+        },
+        onDragLeave: (e: React.DragEvent) => {
+          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setIsDragOver(false);
+        },
+        onDrop: (e: React.DragEvent) => {
+          e.preventDefault();
+          setIsDragOver(false);
+          emitFiles(e.dataTransfer?.files);
+        },
+      }
+    : {};
 
   return (
     <div
       data-slot="tone-prompt-composer"
       data-drag-over={isDragOver ? "true" : undefined}
-      onDragOver={
-        onFilesAdded
-          ? (e) => {
-              e.preventDefault();
-              if (!isDragOver) setIsDragOver(true);
-            }
-          : undefined
-      }
-      onDragLeave={
-        onFilesAdded
-          ? (e) => {
-              if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
-                setIsDragOver(false);
-              }
-            }
-          : undefined
-      }
-      onDrop={
-        onFilesAdded
-          ? (e) => {
-              e.preventDefault();
-              setIsDragOver(false);
-              emitFiles(e.dataTransfer?.files);
-            }
-          : undefined
-      }
+      {...dragProps}
       style={
         keyboardInset > 0
           ? { transform: "translate3d(0, calc(var(--tone-keyboard-inset, 0px) * -1), 0)" }
@@ -312,7 +650,7 @@ export function TonePromptComposer({
       className={toneCn(
         "tone-card relative overflow-visible p-3.5 transition-[border-color,box-shadow,transform] duration-[var(--tone-dur-micro)] focus-within:border-[var(--tone-control-accent)] focus-within:shadow-[var(--tone-shadow-input-focus)]",
         isDragOver && "border-[var(--tone-accent)] ring-1 ring-[var(--tone-ring)]",
-        className,
+        props.className,
       )}
     >
       {onFilesAdded && (
@@ -320,7 +658,7 @@ export function TonePromptComposer({
           ref={fileInputRef}
           type="file"
           multiple
-          accept={accept}
+          accept={props.accept}
           tabIndex={-1}
           aria-hidden="true"
           className="hidden"
@@ -330,79 +668,121 @@ export function TonePromptComposer({
           }}
         />
       )}
-      {/* Floating / Slash Command & @ Mention Completion Menu */}
+
+      {/* Floating Slash / Mention / Draft Stash Menu */}
       <AnimatePresence>
-        {activeTrigger && (
+        {(activeTrigger || (stashPickerOpen && stashItems.length > 0)) && (
           <motion.div
-            key={`trigger-${activeTrigger.kind}`}
-            id={listboxId}
+            key={activeTrigger ? `trigger-${activeTrigger.kind}` : "composer-stash-picker"}
+            id={activeTrigger ? listboxId : stashListboxId}
             role="listbox"
             aria-label={
-              activeTrigger.kind === "slash"
-                ? isZh
-                  ? "斜杠命令"
-                  : "Slash commands"
-                : isZh
-                  ? "引用候选项"
-                  : "Mention suggestions"
+              activeTrigger
+                ? activeTrigger.kind === "slash"
+                  ? copy.slashAria
+                  : copy.mentionAria
+                : copy.stashAria
             }
+            data-slot={activeTrigger ? undefined : "composer-stash-picker"}
             data-tone-glass-host=""
             data-tone-glass-surface="true"
             data-tone-glass-overlay="true"
-            initial={reduced ? { opacity: 0 } : { opacity: 0, y: 6, scale: 0.98 }}
-            animate={{ opacity: 1, y: 0, scale: 1 }}
-            exit={reduced ? { opacity: 0 } : { opacity: 0, y: 4, scale: 0.98 }}
-            transition={resolveToneTransition(
-              {
-                ...TONE_SPRING_SNAPPY,
-                opacity: { duration: TONE_DURATIONS.control, ease: TONE_EASE_OUT },
-              },
-              motionMode,
-            )}
+            {...floatingMotion}
             className="tone-glass-floating absolute inset-x-0 bottom-full z-[var(--tone-z-popover)] mb-2 overflow-hidden rounded-[var(--tone-radius-lg)] border"
           >
             <ToneGlassSurfaceProvider tier="floating">
               <div className="tone-scrollbar relative z-10 max-h-56 overflow-y-auto rounded-[inherit] p-1.5">
                 <div className="px-2 py-1 text-[length:var(--tone-text-sm)] font-medium text-[var(--tone-ink-muted)]">
-                  {activeTrigger.kind === "slash"
-                    ? isZh
-                      ? "命令 (/)"
-                      : "Commands (/)"
-                    : isZh
-                      ? "引用 (@)"
-                      : "Mentions (@)"}
+                  {activeTrigger
+                    ? activeTrigger.kind === "slash"
+                      ? copy.slashHeader
+                      : copy.mentionHeader
+                    : `${copy.stashAria} (${stashItems.length})`}
                 </div>
-                {activeTrigger.kind === "slash"
-                  ? activeTrigger.items.map((cmd, idx) => {
-                      const active = idx === activeMenuIdx;
-                      const prevGroup = idx > 0 ? activeTrigger.items[idx - 1]?.group : undefined;
-                      const showGroupHeader = Boolean(cmd.group && cmd.group !== prevGroup);
+                {activeTrigger?.kind === "mention" && activeTrigger.showPublicBanner && (
+                  <div
+                    data-slot="composer-visibility-banner"
+                    className="mx-1.5 mb-1.5 rounded-[var(--tone-radius-sm)] border border-[var(--tone-border)] bg-[var(--tone-bg-subtle)] px-2.5 py-1 text-[length:var(--tone-text-xs)] text-[var(--tone-ink-muted)]"
+                  >
+                    {activeTrigger.visibilityNotice ?? copy.publicBanner}
+                  </div>
+                )}
+                {(() => {
+                  const optBtn = (
+                    id: string,
+                    slot: string,
+                    active: boolean,
+                    onHover: () => void,
+                    onPick: () => void,
+                    body: React.ReactNode,
+                    source?: string,
+                  ) => (
+                    <button
+                      id={id}
+                      type="button"
+                      data-slot={slot}
+                      data-source={source}
+                      role="option"
+                      tabIndex={-1}
+                      aria-selected={active}
+                      onMouseEnter={onHover}
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        onPick();
+                      }}
+                      className={toneCn(
+                        MENU_OPT_CLS,
+                        active ? "tone-nav-item-active" : MENU_OPT_IDLE,
+                      )}
+                    >
+                      {body}
+                    </button>
+                  );
+                  if (!activeTrigger) {
+                    return stashItems.map((item, idx) => (
+                      <React.Fragment key={item.id}>
+                        {optBtn(
+                          `${stashListboxId}-opt-${idx}`,
+                          "composer-stash-option",
+                          idx === activeStashIdx,
+                          () => setActiveStashIdx(idx),
+                          () => restoreStashAt(idx),
+                          <>
+                            <span className="min-w-0 truncate text-[length:var(--tone-text-sm)] text-[var(--tone-ink)]">
+                              {item.text}
+                            </span>
+                            {item.refTokens.length > 0 && (
+                              <span className="tone-tabular shrink-0 text-[length:var(--tone-text-xs)] text-[var(--tone-ink-muted)]">
+                                @{item.refTokens.length}
+                              </span>
+                            )}
+                          </>,
+                        )}
+                      </React.Fragment>
+                    ));
+                  }
+                  if (activeTrigger.kind === "slash") {
+                    return activeTrigger.items.map((cmd, idx) => {
+                      const grp =
+                        cmd.group ??
+                        (cmd.source ? getSlashSourceLabel(cmd.source, lang) : undefined);
+                      const prev = idx > 0 ? activeTrigger.items[idx - 1] : undefined;
+                      const prevGrp =
+                        prev?.group ??
+                        (prev?.source ? getSlashSourceLabel(prev.source, lang) : undefined);
                       return (
                         <React.Fragment key={cmd.id}>
-                          {showGroupHeader && (
+                          {grp && grp !== prevGrp && (
                             <div className="px-2 pt-1.5 pb-0.5 text-[length:var(--tone-text-xs)] font-medium text-[var(--tone-ink-faint)]">
-                              {cmd.group}
+                              {grp}
                             </div>
                           )}
-                          <button
-                            id={`${listboxId}-opt-${idx}`}
-                            type="button"
-                            data-slot="composer-option"
-                            role="option"
-                            tabIndex={-1}
-                            aria-selected={active}
-                            onMouseEnter={() => setActiveMenuIdx(idx)}
-                            onMouseDown={(e) => {
-                              e.preventDefault();
-                              commitTriggerSelection(idx);
-                            }}
-                            className={toneCn(
-                              "flex w-full cursor-pointer items-center justify-between gap-2 rounded-[var(--tone-radius-md)] px-2.5 py-1.5 text-start transition-colors duration-[var(--tone-dur-micro)] ease-[var(--tone-ease-out)] [@media(hover:none),(pointer:coarse)]:min-h-[44px]",
-                              active
-                                ? "tone-nav-item-active"
-                                : "text-[var(--tone-ink-secondary)] hover:bg-[var(--tone-bg-hover)]",
-                            )}
-                          >
+                          {optBtn(
+                            `${listboxId}-opt-${idx}`,
+                            "composer-option",
+                            idx === activeMenuIdx,
+                            () => setActiveMenuIdx(idx),
+                            () => commitTriggerSelection(idx),
                             <span className="flex min-w-0 items-center gap-2">
                               {cmd.icon && (
                                 <span className="shrink-0 text-[var(--tone-ink-muted)]">
@@ -418,49 +798,53 @@ export function TonePromptComposer({
                               <span className="truncate text-[length:var(--tone-text-sm)] text-[var(--tone-ink-muted)]">
                                 {cmd.description ?? cmd.label}
                               </span>
-                            </span>
-                          </button>
+                            </span>,
+                            cmd.source,
+                          )}
                         </React.Fragment>
                       );
-                    })
-                  : activeTrigger.items.map((m, idx) => {
-                      const active = idx === activeMenuIdx;
-                      return (
-                        <button
-                          key={m.id}
-                          id={`${listboxId}-opt-${idx}`}
-                          type="button"
-                          data-slot="composer-option"
-                          role="option"
-                          tabIndex={-1}
-                          aria-selected={active}
-                          onMouseEnter={() => setActiveMenuIdx(idx)}
-                          onMouseDown={(e) => {
-                            e.preventDefault();
-                            commitTriggerSelection(idx);
-                          }}
-                          className={toneCn(
-                            "flex w-full cursor-pointer items-center justify-between gap-2 rounded-[var(--tone-radius-md)] px-2.5 py-1.5 text-start transition-colors duration-[var(--tone-dur-micro)] ease-[var(--tone-ease-out)] [@media(hover:none),(pointer:coarse)]:min-h-[44px]",
-                            active
-                              ? "tone-nav-item-active"
-                              : "text-[var(--tone-ink-secondary)] hover:bg-[var(--tone-bg-hover)]",
-                          )}
-                        >
+                    });
+                  }
+                  if (activeTrigger.items.length === 0) {
+                    return (
+                      <div className="px-2.5 py-2 text-[length:var(--tone-text-xs)] text-[var(--tone-ink-muted)]">
+                        {remoteSearchLoading ? copy.searchingRefs : copy.noMatchingRefs}
+                      </div>
+                    );
+                  }
+                  return activeTrigger.items.map((m, idx) => (
+                    <React.Fragment key={m.id}>
+                      {optBtn(
+                        `${listboxId}-opt-${idx}`,
+                        "composer-option",
+                        idx === activeMenuIdx,
+                        () => setActiveMenuIdx(idx),
+                        () => commitTriggerSelection(idx),
+                        <>
                           <span className="flex min-w-0 items-center gap-2">
                             {renderMentionKindIcon(m.kind)}
-                            <span
-                              style={{ fontFamily: "var(--tone-font-mono)" }}
-                              className="truncate text-[length:var(--tone-text-sm)] font-medium text-[var(--tone-ink)]"
-                            >
-                              {m.label}
+                            <span className="min-w-0 truncate">
+                              <span
+                                style={{ fontFamily: "var(--tone-font-mono)" }}
+                                className="text-[length:var(--tone-text-sm)] font-medium text-[var(--tone-ink)]"
+                              >
+                                {m.label}
+                              </span>
+                              {m.snippet && (
+                                <span className="ms-2 text-[length:var(--tone-text-xs)] text-[var(--tone-ink-muted)]">
+                                  {m.snippet}
+                                </span>
+                              )}
                             </span>
                           </span>
-                          <span className="shrink-0 text-[length:var(--tone-text-sm)] text-[var(--tone-ink-muted)]">
+                          <span className="shrink-0 text-[length:var(--tone-text-xs)] text-[var(--tone-ink-muted)]">
                             {m.kind}
                           </span>
-                        </button>
-                      );
-                    })}
+                        </>,
+                      )}
+                    </React.Fragment>
+                  ));
+                })()}
               </div>
             </ToneGlassSurfaceProvider>
           </motion.div>
@@ -471,14 +855,10 @@ export function TonePromptComposer({
       <ToneCollapse open={attachments.length > 0} unmountOnExit>
         <div className="mb-2 flex flex-wrap items-center gap-2">
           <AnimatePresence mode="popLayout" initial={false}>
-            {attachments.map((att) => (
+            {attachments.map((att, idx) => (
               <motion.div
                 key={att.id}
-                layout={reduced ? false : "position"}
-                initial={reduced ? { opacity: 0 } : { opacity: 0, scale: 0.9 }}
-                animate={{ opacity: 1, scale: 1 }}
-                exit={reduced ? { opacity: 0 } : { opacity: 0, scale: 0.9 }}
-                transition={resolveToneTransition(TONE_SPRING_SNAPPY, motionMode)}
+                {...chipMotion}
                 className="group relative inline-flex max-w-[200px] items-center gap-2 rounded-[var(--tone-radius-md)] bg-[var(--tone-bg-subtle)] p-1 pe-2 text-[length:var(--tone-text-sm)] text-[var(--tone-ink-secondary)]"
               >
                 {att.kind === "image" && att.previewUrl ? (
@@ -508,12 +888,12 @@ export function TonePromptComposer({
                     </div>
                   )}
                 </div>
-                {onRemoveAttachment && (
+                {props.onRemoveAttachment && (
                   <button
                     type="button"
                     data-slot="composer-chip-remove"
                     aria-label={isZh ? `移除附件 ${att.name}` : `Remove attachment ${att.name}`}
-                    onClick={() => onRemoveAttachment(att.id)}
+                    onClick={() => handleRemoveAttachmentClick(att, idx)}
                     className="tone-focus tone-touch-target inline-flex h-5 w-5 shrink-0 cursor-pointer items-center justify-center rounded-[var(--tone-radius-sm)] text-[var(--tone-ink-muted)] transition-colors duration-[var(--tone-dur-micro)] ease-[var(--tone-ease-out)] hover:bg-[var(--tone-bg-hover)] hover:text-[var(--tone-ink)]"
                   >
                     <X size={11} strokeWidth={TONE_ICON_STROKE} absoluteStrokeWidth />
@@ -529,15 +909,7 @@ export function TonePromptComposer({
         <div className="mb-2 flex flex-wrap items-center gap-1.5">
           <AnimatePresence mode="popLayout" initial={false}>
             {mentions.map((m) => (
-              <motion.span
-                key={m.id}
-                layout={reduced ? false : "position"}
-                initial={reduced ? { opacity: 0 } : { opacity: 0, scale: 0.9 }}
-                animate={{ opacity: 1, scale: 1 }}
-                exit={reduced ? { opacity: 0 } : { opacity: 0, scale: 0.9 }}
-                transition={resolveToneTransition(TONE_SPRING_SNAPPY, motionMode)}
-                className="inline-flex"
-              >
+              <motion.span key={m.id} {...chipMotion} className="inline-flex">
                 <ToneBadge
                   tone="neutral"
                   style={{ fontFamily: "var(--tone-font-mono)" }}
@@ -545,12 +917,12 @@ export function TonePromptComposer({
                 >
                   {renderMentionKindIcon(m.kind)}
                   <span>{m.label}</span>
-                  {onRemoveMention && (
+                  {props.onRemoveMention && (
                     <button
                       type="button"
                       data-slot="composer-chip-remove"
                       aria-label={isZh ? `移除 ${m.label}` : `Remove ${m.label}`}
-                      onClick={() => onRemoveMention(m.id)}
+                      onClick={() => props.onRemoveMention?.(m.id)}
                       className="tone-focus tone-touch-target inline-flex h-4 w-4 cursor-pointer items-center justify-center rounded-[var(--tone-radius-sm)] text-[var(--tone-ink-muted)] transition-colors duration-[var(--tone-dur-micro)] ease-[var(--tone-ease-out)] hover:text-[var(--tone-ink)] [@media(hover:none),(pointer:coarse)]:-my-1 [@media(hover:none),(pointer:coarse)]:-me-1 [@media(hover:none),(pointer:coarse)]:h-6 [@media(hover:none),(pointer:coarse)]:w-6"
                     >
                       <X size={11} strokeWidth={TONE_ICON_STROKE} absoluteStrokeWidth />
@@ -563,98 +935,198 @@ export function TonePromptComposer({
         </div>
       </ToneCollapse>
 
-      <textarea
-        ref={textareaRef}
-        rows={2}
-        role="combobox"
-        aria-label={resolvedPlaceholder}
-        aria-expanded={Boolean(activeTrigger)}
-        aria-controls={activeTrigger ? listboxId : undefined}
-        aria-activedescendant={activeOptionId}
-        aria-autocomplete="list"
-        value={value}
-        onCompositionStart={imeGuard.onCompositionStart}
-        onCompositionEnd={imeGuard.onCompositionEnd}
-        onChange={(e) => {
-          onTypingActivity?.();
-          onChange(e.target.value);
-          setCaretPos(e.target.selectionStart ?? e.target.value.length);
-          setMenuDismissedAt(null);
-        }}
-        onSelect={(e) => {
-          setCaretPos(e.currentTarget.selectionStart ?? e.currentTarget.value.length);
-        }}
-        onPaste={
-          onFilesAdded || onPasteFiles
-            ? (e) => {
-                const files = e.clipboardData?.files;
-                if (files && files.length > 0) {
-                  const arr = Array.from(files);
-                  if (onPasteFiles) {
-                    e.preventDefault();
-                    onPasteFiles(arr);
-                  } else {
-                    emitFiles(files);
+      {/* Pure <textarea> + Lightweight Scroll-Synced Mirror Capsule Overlay */}
+      <div data-slot="composer-editor-wrap" className="relative">
+        <div
+          ref={mirrorRef}
+          aria-hidden="true"
+          data-slot="composer-token-mirror"
+          style={{ fontFamily: "var(--tone-font-sans)" }}
+          className="pointer-events-none absolute inset-0 z-0 max-h-[200px] min-h-[44px] w-full overflow-hidden whitespace-pre-wrap break-words text-[16px] leading-relaxed text-transparent select-none sm:text-[length:var(--tone-text-base)]"
+        >
+          {renderMirrorContent()}
+        </div>
+
+        <textarea
+          ref={textareaRef}
+          rows={2}
+          role="combobox"
+          aria-label={resolvedPlaceholder}
+          aria-expanded={Boolean(activeTrigger || stashPickerOpen)}
+          aria-controls={activeTrigger ? listboxId : stashPickerOpen ? stashListboxId : undefined}
+          aria-activedescendant={activeOptionId}
+          aria-autocomplete="list"
+          value={value}
+          onCompositionStart={imeGuard.onCompositionStart}
+          onCompositionEnd={() => {
+            imeGuard.onCompositionEnd();
+            setCompositionTick((t) => t + 1);
+          }}
+          onScroll={(e) => {
+            if (mirrorRef.current) {
+              mirrorRef.current.scrollTop = e.currentTarget.scrollTop;
+              mirrorRef.current.scrollLeft = e.currentTarget.scrollLeft;
+            }
+          }}
+          onChange={(e) => {
+            props.onTypingActivity?.();
+            const nextValue = e.target.value;
+            onChange(nextValue);
+            setCaretPos(e.target.selectionStart ?? nextValue.length);
+            setMenuDismissedAt(null);
+            if (stashPickerOpen) setStashPickerOpen(false);
+          }}
+          onSelect={(e) => {
+            setCaretPos(e.currentTarget.selectionStart ?? e.currentTarget.value.length);
+          }}
+          onPaste={
+            onFilesAdded || onPasteFiles
+              ? (e) => {
+                  const files = e.clipboardData?.files;
+                  if (files && files.length > 0) {
+                    if (onPasteFiles) {
+                      e.preventDefault();
+                      onPasteFiles(Array.from(files));
+                    } else {
+                      emitFiles(files);
+                    }
                   }
                 }
-              }
-            : undefined
-        }
-        onKeyDown={(e) => {
-          if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
-            onTypingActivity?.();
+              : undefined
           }
-          if (isImeComposing(e) || imeGuard.isBlockedByIme(e)) return;
-          if (!activeTrigger && e.key === "ArrowUp" && !value && onEditLastMessage) {
-            e.preventDefault();
-            onEditLastMessage();
-            return;
-          }
-          if (activeTrigger) {
-            if (e.key === "ArrowDown") {
+          onKeyDown={(e) => {
+            if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey)
+              props.onTypingActivity?.();
+            if (isImeComposing(e) || imeGuard.isBlockedByIme(e)) return;
+
+            if (isComposerStashShortcut(e)) {
               e.preventDefault();
-              setActiveMenuIdx((prev) => (prev + 1) % activeTrigger.items.length);
+              handleStashAction();
               return;
             }
-            if (e.key === "ArrowUp") {
+
+            if (isComposerUndoShortcut(e) && props.onRestoreAttachment) {
+              const undoResult = popRemovedAttachmentUndo(attachmentUndoStack, value);
+              if (undoResult) {
+                e.preventDefault();
+                setAttachmentUndoStack(undoResult.nextStack);
+                props.onRestoreAttachment(
+                  undoResult.restored.attachment,
+                  undoResult.restored.index,
+                );
+                return;
+              }
+            }
+
+            const navAction = matchComposerListNavKey(e);
+            if (stashPickerOpen && stashItems.length > 0 && !activeTrigger && navAction) {
               e.preventDefault();
-              setActiveMenuIdx(
-                (prev) => (prev - 1 + activeTrigger.items.length) % activeTrigger.items.length,
+              if (navAction === "next") setActiveStashIdx((prev) => (prev + 1) % stashItems.length);
+              else if (navAction === "prev")
+                setActiveStashIdx((prev) => (prev - 1 + stashItems.length) % stashItems.length);
+              else if (navAction === "commit") restoreStashAt(activeStashIdx);
+              else if (navAction === "dismiss") setStashPickerOpen(false);
+              return;
+            }
+
+            if (activeTrigger && navAction) {
+              const itemCount = activeTrigger.items.length;
+              if (navAction === "dismiss") {
+                e.preventDefault();
+                setMenuDismissedAt(activeTrigger.key);
+                return;
+              }
+              if (itemCount > 0) {
+                e.preventDefault();
+                if (navAction === "next") setActiveMenuIdx((prev) => (prev + 1) % itemCount);
+                else if (navAction === "prev")
+                  setActiveMenuIdx((prev) => (prev - 1 + itemCount) % itemCount);
+                else if (navAction === "commit") commitTriggerSelection(activeMenuIdx);
+                return;
+              }
+            }
+
+            if (
+              (e.key === "Backspace" || e.key === "Delete") &&
+              !e.metaKey &&
+              !e.ctrlKey &&
+              !e.altKey &&
+              tokenSegments.length > 0
+            ) {
+              const selStart = e.currentTarget.selectionStart;
+              const selEnd = e.currentTarget.selectionEnd;
+              if (selStart !== null && selEnd !== null && selStart === selEnd) {
+                const atomicRange = resolveAtomicDeleteRange(value, selStart, e.key, tokenSegments);
+                if (atomicRange) {
+                  e.preventDefault();
+                  const nextVal = value.slice(0, atomicRange.start) + value.slice(atomicRange.end);
+                  onChange(nextVal);
+                  setCaretPos(atomicRange.start);
+                  const pruned = pruneOrphanedDraftRefTokens(
+                    nextVal,
+                    activeRefTokens,
+                    atomicRange.removedToken,
+                  );
+                  if (pruned.length !== activeRefTokens.length) updateRefTokens(pruned);
+                  window.requestAnimationFrame(() => {
+                    textareaRef.current?.setSelectionRange(atomicRange.start, atomicRange.start);
+                  });
+                  return;
+                }
+              }
+            }
+
+            if (e.key === "Tab" && !e.shiftKey && canUseGhostSuggestion && props.ghostSuggestion) {
+              e.preventDefault();
+              const g = props.ghostSuggestion;
+              onChange(g);
+              setCaretPos(g.length);
+              window.requestAnimationFrame(() =>
+                textareaRef.current?.setSelectionRange(g.length, g.length),
               );
               return;
             }
-            if (e.key === "Enter" || e.key === "Tab") {
+
+            if (!activeTrigger && e.key === "ArrowUp" && !value && props.onEditLastMessage) {
               e.preventDefault();
-              commitTriggerSelection(activeMenuIdx);
+              props.onEditLastMessage();
               return;
             }
-            if (e.key === "Escape") {
+
+            if (e.key === "Escape" && streaming && onStop) {
               e.preventDefault();
-              setMenuDismissedAt(activeTrigger.key);
+              coyoteGuard.markManualStop();
+              onStop();
               return;
             }
-          }
-          if (e.key === "Escape" && streaming && onStop) {
-            e.preventDefault();
-            coyoteGuard.markManualStop();
-            onStop();
-            return;
-          }
-          if (e.key === "Enter" && !e.shiftKey) {
-            e.preventDefault();
-            if (
-              !streaming &&
-              coyoteGuard.canTriggerKeyboardSubmit() &&
-              (value.trim() || attachments.length > 0)
-            ) {
-              onSubmit();
+
+            if (e.key === "Enter" && !e.shiftKey) {
+              if (streaming) {
+                if (value.trim() || attachments.length > 0) {
+                  if ((e.metaKey || e.ctrlKey || e.altKey) && onQueue) {
+                    e.preventDefault();
+                    dispatchSubmit("queue");
+                  } else if (!e.metaKey && !e.ctrlKey && !e.altKey && onSteer) {
+                    e.preventDefault();
+                    dispatchSubmit("steer");
+                  }
+                }
+                return;
+              }
+              e.preventDefault();
+              if (
+                coyoteGuard.canTriggerKeyboardSubmit() &&
+                (value.trim() || attachments.length > 0)
+              ) {
+                dispatchSubmit("send");
+              }
             }
-          }
-        }}
-        placeholder={resolvedPlaceholder}
-        style={{ fontFamily: "var(--tone-font-sans)" }}
-        className="tone-input-focus tone-scrollbar tone-field-autosize max-h-[200px] min-h-[44px] w-full resize-none overflow-y-auto bg-transparent text-[16px] leading-relaxed text-[var(--tone-ink)] outline-none placeholder:text-[var(--tone-ink-faint)] sm:text-[length:var(--tone-text-base)]"
-      />
+          }}
+          placeholder={resolvedPlaceholder}
+          style={{ fontFamily: "var(--tone-font-sans)" }}
+          className="tone-input-focus tone-scrollbar tone-field-autosize relative z-10 max-h-[200px] min-h-[44px] w-full resize-none overflow-y-auto bg-transparent text-[16px] leading-relaxed text-[var(--tone-ink)] outline-none placeholder:text-[var(--tone-ink-faint)] sm:text-[length:var(--tone-text-base)]"
+        />
+      </div>
 
       <div className="mt-2 flex items-end justify-between gap-1.5 pt-1">
         <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1">
@@ -664,60 +1136,67 @@ export function TonePromptComposer({
               size="icon-sm"
               className="tone-touch-target"
               onClick={() => {
-                if (onAddAttachment) {
-                  onAddAttachment();
-                } else if (fileInputRef.current) {
-                  fileInputRef.current.click();
-                }
+                if (props.onAddAttachment) props.onAddAttachment();
+                else fileInputRef.current?.click();
               }}
-              aria-label={isZh ? "添加附件" : "Add attachment"}
-              title={isZh ? "添加附件" : "Add attachment"}
+              aria-label={copy.addAttachment}
+              title={copy.addAttachment}
             >
               <Paperclip size={14} strokeWidth={TONE_ICON_STROKE} absoluteStrokeWidth />
             </ToneButton>
           )}
-          {toolbarLeading}
-          {models && model && onModelChange && (
+          {canUseStash && (
+            <ToneButton
+              variant="ghost"
+              size={stashItems.length > 0 ? "xs" : "icon-sm"}
+              data-slot="composer-stash-button"
+              className="tone-touch-target gap-1"
+              onClick={handleStashAction}
+              aria-label={
+                value.trim().length > 0
+                  ? copy.stashDraft
+                  : `${copy.stashAria} (${stashItems.length})`
+              }
+              title={value.trim().length > 0 ? copy.stashDraftTitle : copy.restoreStashTitle}
+            >
+              <Archive size={14} strokeWidth={TONE_ICON_STROKE} absoluteStrokeWidth />
+              {stashItems.length > 0 && (
+                <span className="tone-tabular text-[length:var(--tone-text-xs)]">
+                  {stashItems.length}
+                </span>
+              )}
+            </ToneButton>
+          )}
+          {props.toolbarLeading}
+          {props.models && props.model && props.onModelChange && (
             <ToneModelSwitcher
               size="sm"
               side="top"
               triggerVariant="ghost"
-              models={models}
-              value={model}
-              onValueChange={onModelChange}
-              params={modelParams}
-              onParamsChange={onModelParamsChange}
+              models={props.models}
+              value={props.model}
+              onValueChange={props.onModelChange}
+              params={props.modelParams}
+              onParamsChange={props.onModelParamsChange}
               locale={locale}
-              ariaLabel={isZh ? "选择模型" : "Select model"}
+              ariaLabel={copy.selectModel}
             />
           )}
-          {toolbarTrailing}
+          {props.toolbarTrailing}
           {showContext && clampedCtx !== null && (
             <span
-              title={
-                contextLabel
-                  ? `${contextLabel} ${clampedCtx}%`
-                  : isZh
-                    ? `上下文 ${clampedCtx}%`
-                    : `Context ${clampedCtx}%`
-              }
+              title={contextTitle}
               className="tone-tabular inline-flex shrink-0 items-center gap-1.5 rounded-[var(--tone-radius-sm)] px-1.5 py-1 text-[length:var(--tone-text-sm)] font-medium text-[var(--tone-ink-muted)] sm:px-2"
             >
               <ToneProgressRing
                 value={clampedCtx}
                 size="xs"
                 tone={clampedCtx > 80 ? "warning" : "accent"}
-                label={
-                  contextLabel
-                    ? `${contextLabel} ${clampedCtx}%`
-                    : isZh
-                      ? `上下文 ${clampedCtx}%`
-                      : `Context ${clampedCtx}%`
-                }
+                label={contextTitle}
                 locale={locale}
               />
               <span className="hidden sm:inline">
-                {contextLabel ? `${contextLabel} ${clampedCtx}%` : `${clampedCtx}%`}
+                {props.contextLabel ? `${props.contextLabel} ${clampedCtx}%` : `${clampedCtx}%`}
               </span>
               <span className="sm:hidden">{clampedCtx}%</span>
             </span>
@@ -725,7 +1204,7 @@ export function TonePromptComposer({
         </div>
 
         <div className="ms-auto flex shrink-0 items-center gap-1.5">
-          {statusSlot}
+          {props.statusSlot}
           <ToneButton
             variant="primary"
             size="icon-sm"
@@ -737,46 +1216,28 @@ export function TonePromptComposer({
                 return;
               }
               if (!coyoteGuard.canTriggerPointerSubmit()) return;
-              onSubmit();
+              dispatchSubmit("send");
             }}
             disabled={!canSend}
-            aria-label={streaming ? (isZh ? "停止" : "Stop") : isZh ? "发送" : "Send"}
+            aria-label={streaming ? copy.stop : copy.send}
           >
             <AnimatePresence mode="popLayout" initial={false}>
-              {streaming ? (
-                <motion.span
-                  key="stop"
-                  initial={reduced ? { opacity: 0 } : { opacity: 0, scale: 0.78 }}
-                  animate={{ opacity: 1, scale: 1 }}
-                  exit={reduced ? { opacity: 0 } : { opacity: 0, scale: 0.78 }}
-                  transition={resolveToneTransition(
-                    { duration: TONE_DURATIONS.micro, ease: TONE_EASE_OUT },
-                    motionMode,
-                  )}
-                  className="inline-flex items-center justify-center"
-                >
+              <motion.span
+                key={streaming ? "stop" : "send"}
+                {...sendIconMotion}
+                className="inline-flex items-center justify-center"
+              >
+                {streaming ? (
                   <Square
                     size={12}
                     strokeWidth={TONE_ICON_STROKE}
                     absoluteStrokeWidth
                     fill="currentColor"
                   />
-                </motion.span>
-              ) : (
-                <motion.span
-                  key="send"
-                  initial={reduced ? { opacity: 0 } : { opacity: 0, scale: 0.78 }}
-                  animate={{ opacity: 1, scale: 1 }}
-                  exit={reduced ? { opacity: 0 } : { opacity: 0, scale: 0.78 }}
-                  transition={resolveToneTransition(
-                    { duration: TONE_DURATIONS.micro, ease: TONE_EASE_OUT },
-                    motionMode,
-                  )}
-                  className="inline-flex items-center justify-center"
-                >
+                ) : (
                   <ToneIconSend size={14} />
-                </motion.span>
-              )}
+                )}
+              </motion.span>
             </AnimatePresence>
           </ToneButton>
         </div>
