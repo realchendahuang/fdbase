@@ -130,9 +130,11 @@ func FormatJSON(v any) json.RawMessage {
 
 // ToolDef describes a structured FDBase tool callable by the AI runtime.
 type ToolDef struct {
-	Name        string          `json:"name"`
-	Description string          `json:"description"`
-	Parameters  json.RawMessage `json:"parameters,omitempty"`
+	Name         string          `json:"name"`
+	Description  string          `json:"description"`
+	Parameters   json.RawMessage `json:"parameters,omitempty"`
+	OutputSchema json.RawMessage `json:"output_schema,omitempty"`
+	Deferred     bool            `json:"deferred,omitempty"`
 }
 
 // CallerIdentity carries the authenticated caller's org, user, department, and role
@@ -618,6 +620,7 @@ const (
 	StreamEventClarifyRequested  = "clarify.requested"
 	StreamEventClarifyAnswered   = "clarify.answered"
 	StreamEventApprovalRequested = "approval.requested"
+	StreamEventSubagentEvent     = "subagent.event"
 	StreamEventSubagentPromoted  = "subagent.promoted"
 	StreamEventBufferGap         = "buffer.gap"
 	StreamEventRunTerminal       = "run.terminal"

@@ -413,6 +413,59 @@ func (r *CompositeToolRegistry) snapshot() *toolDispatchSnap {
 	return &toolDispatchSnap{}
 }
 
+// ListCoreTools returns always-loaded (non-deferred) tool definitions such as core KB/Tables/PTC tools.
+func (r *CompositeToolRegistry) ListCoreTools(ctx context.Context, req contracts.RunRequest) []contracts.ToolDef {
+	all := r.ListTools(ctx, req)
+	core := make([]contracts.ToolDef, 0, len(all))
+	for _, d := range all {
+		if !d.Deferred {
+			core = append(core, d)
+		}
+	}
+	return core
+}
+
+// DeferredToolProvider is an optional interface implemented by ToolProviders (such as
+// ExternalMCPProvider) that expose a deferred catalog of tools to avoid polluting the
+// initial LLM system prompt / prefix KV cache.
+type DeferredToolProvider interface {
+	ListDeferredTools(ctx context.Context, req contracts.RunRequest) []contracts.ToolDef
+}
+
+// ListDeferredTools returns tools registered in the DeferredCatalog (e.g., external MCP tools
+// marked deferred so first-turn Prompt Cache prefixes stay untouched).
+func (r *CompositeToolRegistry) ListDeferredTools(ctx context.Context, req contracts.RunRequest) []contracts.ToolDef {
+	snap := r.snapshot()
+	var defs []contracts.ToolDef
+	seen := make(map[string]struct{})
+	for _, p := range snap.providers {
+		if dp, ok := p.(DeferredToolProvider); ok {
+			for _, d := range dp.ListDeferredTools(ctx, req) {
+				if d.Name == "" {
+					continue
+				}
+				if _, dup := seen[d.Name]; dup {
+					continue
+				}
+				d.Deferred = true
+				seen[d.Name] = struct{}{}
+				defs = append(defs, d)
+			}
+		}
+		for _, d := range p.ListTools(ctx, req) {
+			if d.Name == "" || !d.Deferred {
+				continue
+			}
+			if _, dup := seen[d.Name]; dup {
+				continue
+			}
+			seen[d.Name] = struct{}{}
+			defs = append(defs, d)
+		}
+	}
+	return defs
+}
+
 func (r *CompositeToolRegistry) ListTools(ctx context.Context, req contracts.RunRequest) []contracts.ToolDef {
 	snap := r.snapshot()
 	defs := make([]contracts.ToolDef, 0, len(snap.byName)+4)

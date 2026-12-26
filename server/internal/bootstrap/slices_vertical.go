@@ -317,10 +317,11 @@ func sliceDevStudio() BuiltinSlice {
 		OpenAPIRegistrar: func() httpx.RouteRegistrar { return &apidevstudio.Handler{} },
 		Apply: func(ctx context.Context, s *extruntime.Scope, st *BuiltinBootstrapState) error {
 			mod, err := devstudio.NewModule(devstudio.ServiceConfig{
-				Pool:       st.DBMgr.Pooled(),
-				DirectPool: st.DBMgr.Direct(),
-				Vault:      st.Vault,
-				EventBus:   st.EventBus,
+				Pool:            st.DBMgr.Pooled(),
+				DirectPool:      st.DBMgr.Direct(),
+				Vault:           st.Vault,
+				EventBus:        st.EventBus,
+				OAuthChallenges: apibridge.NewMCPOAuthChallengeStore(st.AuthSvc),
 			})
 			if err != nil {
 				return err

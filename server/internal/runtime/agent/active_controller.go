@@ -41,14 +41,27 @@ type QueuedSteer struct {
 	AcceptedAt        time.Time `json:"accepted_at"`
 }
 
+const (
+	// PromoteReasonSteer is the canonical reason emitted when an incoming /steer
+	// promotes a blocking foreground subagent to continue running in the background.
+	PromoteReasonSteer = "steer"
+)
+
+type foregroundPromoterEntry struct {
+	subagentRunID    string
+	parentToolCallID string
+	role             string
+	promote          func(reason string) bool
+}
+
 type pendingClarify struct {
 	question contracts.ClarifyQuestion
 	answerCh chan map[string]any
 }
 
 // ActiveRunController coordinates server-authoritative mid-flight Steer (Phases A/B/C/D with
-// `client_send_key` idempotency and Phase C pending approval cancellation) and Clarify
-// suspend/resume for a single active AgentRun.
+// `client_send_key` idempotency and Phase C pending approval cancellation), foreground subagent
+// promotion on steer, and Clarify suspend/resume for a single active AgentRun.
 type ActiveRunController struct {
 	runID             string
 	triggeredByUserID string
@@ -56,28 +69,123 @@ type ActiveRunController struct {
 	canceller         contracts.PendingApprovalCanceller
 	steerNotify       chan struct{}
 
-	mu                 sync.Mutex
-	phase              string
-	steerQueue         []QueuedSteer
-	seenSteerKeys      map[string]contracts.SteerRunResponse
-	pendingApprovals   map[string]struct{}
-	pendingClarifies   map[string]*pendingClarify
-	promotedSubagentID string
+	mu                  sync.Mutex
+	phase               string
+	steerQueue          []QueuedSteer
+	seenSteerKeys       map[string]contracts.SteerRunResponse
+	pendingApprovals    map[string]struct{}
+	pendingClarifies    map[string]*pendingClarify
+	foregroundPromoters map[string]foregroundPromoterEntry
+	promotedSubagentID  string
 }
 
 // NewActiveRunController constructs a controller for an active run.
 func NewActiveRunController(runID, triggeredByUserID string, ring *RunEventRing, canceller contracts.PendingApprovalCanceller) *ActiveRunController {
 	return &ActiveRunController{
-		runID:             strings.Clone(strings.TrimSpace(runID)),
-		triggeredByUserID: strings.Clone(strings.TrimSpace(triggeredByUserID)),
-		ring:              ring,
-		canceller:         canceller,
-		steerNotify:       make(chan struct{}, 1),
-		phase:             RunStatusQueued,
-		seenSteerKeys:     make(map[string]contracts.SteerRunResponse),
-		pendingApprovals:  make(map[string]struct{}),
-		pendingClarifies:  make(map[string]*pendingClarify),
+		runID:               strings.Clone(strings.TrimSpace(runID)),
+		triggeredByUserID:   strings.Clone(strings.TrimSpace(triggeredByUserID)),
+		ring:                ring,
+		canceller:           canceller,
+		steerNotify:         make(chan struct{}, 1),
+		phase:               RunStatusQueued,
+		seenSteerKeys:       make(map[string]contracts.SteerRunResponse),
+		pendingApprovals:    make(map[string]struct{}),
+		pendingClarifies:    make(map[string]*pendingClarify),
+		foregroundPromoters: make(map[string]foregroundPromoterEntry),
 	}
+}
+
+// RegisterForegroundPromoter registers a callback invoked when an incoming /steer promotes
+// a foreground-blocking subagent to background execution without cancelling it.
+func (c *ActiveRunController) RegisterForegroundPromoter(subagentRunID, parentToolCallID, role string, promote func(reason string) bool) {
+	if c == nil || promote == nil {
+		return
+	}
+	id := strings.Clone(strings.TrimSpace(subagentRunID))
+	if id == "" {
+		return
+	}
+	c.mu.Lock()
+	if c.foregroundPromoters == nil {
+		c.foregroundPromoters = make(map[string]foregroundPromoterEntry)
+	}
+	c.foregroundPromoters[id] = foregroundPromoterEntry{
+		subagentRunID:    id,
+		parentToolCallID: strings.Clone(strings.TrimSpace(parentToolCallID)),
+		role:             strings.Clone(strings.TrimSpace(role)),
+		promote:          promote,
+	}
+	c.mu.Unlock()
+}
+
+// UnregisterForegroundPromoter removes a previously registered foreground subagent promoter.
+func (c *ActiveRunController) UnregisterForegroundPromoter(subagentRunID string) {
+	if c == nil {
+		return
+	}
+	id := strings.TrimSpace(subagentRunID)
+	if id == "" {
+		return
+	}
+	c.mu.Lock()
+	delete(c.foregroundPromoters, id)
+	c.mu.Unlock()
+}
+
+// PromoteForegroundSubagents promotes all currently blocking foreground subagents of this run
+// to background execution (without cancelling their goroutines) and emits `subagent.promoted`
+// frames to the parent RunEventRing.
+func (c *ActiveRunController) PromoteForegroundSubagents(reason string) []string {
+	if c == nil {
+		return nil
+	}
+	cleanReason := strings.Clone(strings.TrimSpace(reason))
+	if cleanReason == "" {
+		cleanReason = PromoteReasonSteer
+	}
+	c.mu.Lock()
+	if len(c.foregroundPromoters) == 0 {
+		c.mu.Unlock()
+		return nil
+	}
+	entries := make([]foregroundPromoterEntry, 0, len(c.foregroundPromoters))
+	for _, e := range c.foregroundPromoters {
+		entries = append(entries, e)
+	}
+	clear(c.foregroundPromoters)
+	c.mu.Unlock()
+
+	sort.Slice(entries, func(i, j int) bool {
+		return entries[i].subagentRunID < entries[j].subagentRunID
+	})
+
+	promoted := make([]string, 0, len(entries))
+	for _, e := range entries {
+		if e.promote == nil || !e.promote(cleanReason) {
+			continue
+		}
+		promoted = append(promoted, e.subagentRunID)
+		c.mu.Lock()
+		c.promotedSubagentID = e.subagentRunID
+		c.mu.Unlock()
+		if c.ring != nil {
+			pPayload, _ := json.Marshal(map[string]any{
+				"subagent_run_id":     e.subagentRunID,
+				"subagent_id":         e.subagentRunID,
+				"parent_run_id":       c.runID,
+				"parent_tool_call_id": e.parentToolCallID,
+				"role":                e.role,
+				"reason":              cleanReason,
+			})
+			c.ring.Publish(contracts.StreamEventSubagentPromoted, cleanReason, pPayload)
+		}
+	}
+	return promoted
+}
+
+// EnqueueSteer is a semantic alias for Steer invoked by callers enqueueing mid-flight steering.
+func (c *ActiveRunController) EnqueueSteer(ctx context.Context, callerUserID string, req contracts.SteerRunRequest) (contracts.SteerRunResponse, error) {
+	return c.Steer(ctx, callerUserID, req)
 }
 
 // Phase returns the current server-authoritative execution phase.
@@ -308,6 +416,13 @@ func (c *ActiveRunController) Steer(ctx context.Context, callerUserID string, re
 			})
 			c.ring.Publish(contracts.StreamEventSubagentPromoted, "", pPayload)
 		}
+	}
+
+	// Phase B foreground-to-background promotion: when a steering instruction arrives while
+	// the parent run is synchronously waiting on foreground subagents, promote them to
+	// background execution immediately so the parent turn unblocks without losing subagent work.
+	if mode == contracts.SteerModeInterrupt || mode == contracts.SteerModeAppend {
+		c.PromoteForegroundSubagents(PromoteReasonSteer)
 	}
 
 	return resp, nil

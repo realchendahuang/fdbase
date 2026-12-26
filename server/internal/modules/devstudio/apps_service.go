@@ -19,6 +19,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"golang.org/x/sync/singleflight"
 
 	"github.com/fdbase/fdbase/server/internal/platform/crypto"
 	"github.com/fdbase/fdbase/server/internal/platform/drivers"
@@ -33,18 +34,21 @@ type ServiceConfig struct {
 	EventBus             drivers.EventBus
 	AllowPrivateWebhooks bool
 	MCPNetPolicy         *netsec.Policy
+	OAuthChallenges      OAuthChallengeStore
 }
 
 // Service implements mod-dev-studio business logic:
 // L1 app hosting, isolated PG17 role provisioning (role_app_<slug>), immutable releases & 1s rollback,
 // dev works, vetted AI skills, and MCP connectors.
 type Service struct {
-	pool         *pgxpool.Pool
-	directPool   *pgxpool.Pool
-	vault        *crypto.Vault
-	bus          drivers.EventBus
-	mcpNetPolicy netsec.Policy
-	deployMu     sync.Mutex
+	pool              *pgxpool.Pool
+	directPool        *pgxpool.Pool
+	vault             *crypto.Vault
+	bus               drivers.EventBus
+	mcpNetPolicy      netsec.Policy
+	oauthChallenges   OAuthChallengeStore
+	oauthRefreshGroup singleflight.Group
+	deployMu          sync.Mutex
 }
 
 // NewService constructs a mod-dev-studio Service.
@@ -63,12 +67,17 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		mcpPolicy = *cfg.MCPNetPolicy
 		mcpPolicy.DisableProxy = true
 	}
+	chStore := cfg.OAuthChallenges
+	if chStore == nil {
+		chStore = newMemoryOAuthChallengeStore()
+	}
 	return &Service{
-		pool:         cfg.Pool,
-		directPool:   direct,
-		vault:        cfg.Vault,
-		bus:          cfg.EventBus,
-		mcpNetPolicy: mcpPolicy,
+		pool:            cfg.Pool,
+		directPool:      direct,
+		vault:           cfg.Vault,
+		bus:             cfg.EventBus,
+		mcpNetPolicy:    mcpPolicy,
+		oauthChallenges: chStore,
 	}, nil
 }
 
