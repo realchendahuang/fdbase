@@ -4,17 +4,125 @@
 
 import { ToneButton } from "@/components/ui/button";
 import { TONE_ICON_STROKE } from "@/components/ui/icons";
+import { ToneL2Disclosure } from "@/components/ui/l2-disclosure";
 import { TonePopover } from "@/components/ui/popover";
 import { toneCn } from "@/lib/tone-cn";
 import { isToneZhLocale, type ToneLocale, triggerToneSound } from "@/lib/tone-format";
 import { triggerToneHaptic, useToneLocale } from "@/lib/tone-runtime";
-import { SlidersHorizontal } from "lucide-react";
+import { Minimize2, SlidersHorizontal } from "lucide-react";
 import * as React from "react";
 
 function normalizePct(value: number): number {
   if (!Number.isFinite(value)) return 0;
   const pct = value > 0 && value <= 1 ? value * 100 : value;
   return Math.max(0, Math.min(100, Math.round(pct)));
+}
+
+export interface HonestCompactTriggerInput {
+  contextWindow: number;
+  outputReserve?: number;
+  configuredCompactPct?: number;
+  agentCompactWindowPct?: number;
+  agentCompactWindow?: number;
+}
+
+/**
+ * Computes the real auto-compact trigger threshold (%) taking output reserve,
+ * user-configured threshold, and effective agent compact window into account.
+ */
+export function computeHonestCompactTriggerPct(input: HonestCompactTriggerInput): number {
+  const contextWindow =
+    Number.isFinite(input.contextWindow) && input.contextWindow > 0 ? input.contextWindow : 1;
+  const outputReserve =
+    typeof input.outputReserve === "number" &&
+    Number.isFinite(input.outputReserve) &&
+    input.outputReserve > 0
+      ? input.outputReserve
+      : 0;
+  const configuredPct =
+    typeof input.configuredCompactPct === "number" && Number.isFinite(input.configuredCompactPct)
+      ? input.configuredCompactPct
+      : 100;
+  const reserveLimitedPct = Math.floor(((contextWindow - outputReserve) / contextWindow) * 100);
+
+  let effectiveAgentCompactPct = 100;
+  if (
+    typeof input.agentCompactWindowPct === "number" &&
+    Number.isFinite(input.agentCompactWindowPct)
+  ) {
+    effectiveAgentCompactPct = Math.min(effectiveAgentCompactPct, input.agentCompactWindowPct);
+  }
+  if (
+    typeof input.agentCompactWindow === "number" &&
+    Number.isFinite(input.agentCompactWindow) &&
+    input.agentCompactWindow > 0
+  ) {
+    const windowPct = Math.floor((input.agentCompactWindow / contextWindow) * 100);
+    effectiveAgentCompactPct = Math.min(effectiveAgentCompactPct, windowPct);
+  }
+
+  const raw = Math.min(configuredPct, reserveLimitedPct, effectiveAgentCompactPct);
+  return Math.max(1, Math.min(100, Math.floor(raw)));
+}
+
+export interface ContextGaugeStateInput {
+  usedTokens: number;
+  maxTokens: number;
+  outputReserve?: number;
+  configuredCompactPct?: number;
+  agentCompactWindowPct?: number;
+  agentCompactWindow?: number;
+}
+
+export interface ContextGaugeState {
+  pct: number;
+  triggerPct: number;
+  hiddenByDefault: boolean;
+  thresholdLevel: "normal" | "warning" | "danger";
+  colorVar: "--tone-ink-muted" | "--tone-chart-2" | "--tone-warning" | "--tone-danger";
+}
+
+/**
+ * Resolves the honest context gauge visibility, semantic threshold level, and
+ * Tone UI color token based on real usage and effective compact trigger line.
+ */
+export function resolveContextGaugeState(input: ContextGaugeStateInput): ContextGaugeState {
+  const safeMax = Number.isFinite(input.maxTokens) && input.maxTokens > 0 ? input.maxTokens : 1;
+  const safeUsed = Number.isFinite(input.usedTokens) && input.usedTokens > 0 ? input.usedTokens : 0;
+  const pct = Math.max(0, Math.min(100, Math.round((safeUsed / safeMax) * 100)));
+  const triggerPct = computeHonestCompactTriggerPct({
+    contextWindow: safeMax,
+    outputReserve: input.outputReserve,
+    configuredCompactPct: input.configuredCompactPct,
+    agentCompactWindowPct: input.agentCompactWindowPct,
+    agentCompactWindow: input.agentCompactWindow,
+  });
+  const hiddenByDefault = pct < 50 && triggerPct - pct > 15;
+
+  let thresholdLevel: "normal" | "warning" | "danger";
+  let colorVar: ContextGaugeState["colorVar"];
+
+  if (pct >= 90 || pct >= triggerPct) {
+    thresholdLevel = "danger";
+    colorVar = "--tone-danger";
+  } else if (pct >= 75) {
+    thresholdLevel = "warning";
+    colorVar = "--tone-warning";
+  } else if (pct >= 50) {
+    thresholdLevel = "normal";
+    colorVar = "--tone-chart-2";
+  } else {
+    thresholdLevel = "normal";
+    colorVar = "--tone-ink-muted";
+  }
+
+  return {
+    pct,
+    triggerPct,
+    hiddenByDefault,
+    thresholdLevel,
+    colorVar,
+  };
 }
 
 export interface ToneTokenBreakdown {
@@ -35,6 +143,13 @@ export interface ToneTokenMeterProps {
   align?: "start" | "center" | "end";
   /** Optional trigger inside the popover to open a full `ToneContextTray` */
   onOpenTray?: () => void;
+  outputReserve?: number;
+  configuredCompactPct?: number;
+  agentCompactWindowPct?: number;
+  agentCompactWindow?: number;
+  alwaysVisible?: boolean;
+  onCompact?: () => void;
+  compactLabel?: string;
   locale?: ToneLocale;
   className?: string;
 }
@@ -55,23 +170,38 @@ export function ToneTokenMeter({
   model,
   align = "end",
   onOpenTray,
+  outputReserve,
+  configuredCompactPct,
+  agentCompactWindowPct,
+  agentCompactWindow,
+  alwaysVisible = false,
+  onCompact,
+  compactLabel,
   locale: localeProp,
   className = "",
 }: ToneTokenMeterProps) {
   const activeLocale = useToneLocale(localeProp);
   const isZh = isToneZhLocale(activeLocale);
-  const pct = Math.max(0, Math.min(100, Math.round((usedTokens / Math.max(1, maxTokens)) * 100)));
-  const ringR = 6.5;
-  const ringC = 2 * Math.PI * ringR;
-  const ringOffset = ringC * (1 - pct / 100);
-  const thresholdLevel: "normal" | "warning" | "danger" =
-    pct >= 85 ? "danger" : pct >= 68 ? "warning" : "normal";
-  const toneColor =
-    thresholdLevel === "danger"
-      ? "var(--tone-danger)"
-      : thresholdLevel === "warning"
-        ? "var(--tone-warning)"
-        : "var(--tone-chart-1)";
+
+  const gauge = React.useMemo(
+    () =>
+      resolveContextGaugeState({
+        usedTokens,
+        maxTokens,
+        outputReserve,
+        configuredCompactPct,
+        agentCompactWindowPct,
+        agentCompactWindow,
+      }),
+    [
+      usedTokens,
+      maxTokens,
+      outputReserve,
+      configuredCompactPct,
+      agentCompactWindowPct,
+      agentCompactWindow,
+    ],
+  );
 
   const segs = React.useMemo(() => {
     const b = breakdown ?? {
@@ -108,6 +238,35 @@ export function ToneTokenMeter({
     ];
   }, [breakdown, usedTokens, isZh]);
 
+  if (gauge.hiddenByDefault && !alwaysVisible) {
+    return null;
+  }
+
+  const ringR = 6.5;
+  const ringC = 2 * Math.PI * ringR;
+  const ringOffset = ringC * (1 - gauge.pct / 100);
+  const toneColor = `var(${gauge.colorVar})`;
+
+  const l0StatusLabel =
+    gauge.thresholdLevel === "danger"
+      ? isZh
+        ? "即将自动整理"
+        : "Auto-compact soon"
+      : gauge.thresholdLevel === "warning"
+        ? isZh
+          ? "记忆较满"
+          : "Memory filling"
+        : isZh
+          ? "记忆充足"
+          : "Memory plenty";
+
+  const compactStatusCopy = isZh
+    ? `将于 ${gauge.triggerPct}% 自动整理对话记忆`
+    : `Auto-compacts at ${gauge.triggerPct}%`;
+
+  const resolvedCompactLabel =
+    compactLabel ?? (isZh ? "立即整理对话记忆" : "Compact conversation memory");
+
   return (
     <TonePopover
       align={align}
@@ -116,12 +275,9 @@ export function ToneTokenMeter({
         <button
           type="button"
           data-slot="tone-token-meter"
-          data-threshold={thresholdLevel}
-          aria-label={
-            isZh
-              ? `上下文用量 ${pct}% (${formatCompactTokens(usedTokens)} / ${formatCompactTokens(maxTokens)})`
-              : `Context usage ${pct}% (${formatCompactTokens(usedTokens)} / ${formatCompactTokens(maxTokens)})`
-          }
+          data-threshold={gauge.thresholdLevel}
+          data-trigger-pct={gauge.triggerPct}
+          aria-label={`${l0StatusLabel} ${gauge.pct}%`}
           className={toneCn(
             "tone-focus tone-pressable tone-touch-target tone-tabular inline-flex cursor-pointer items-center gap-2 rounded-[var(--tone-radius-md)] border border-[var(--tone-border)] bg-[var(--tone-bg-surface)] px-2.5 py-1 text-[var(--tone-ink)] transition-colors duration-[var(--tone-dur-micro)] hover:border-[var(--tone-border-hover)]",
             className,
@@ -156,150 +312,204 @@ export function ToneTokenMeter({
               className="transition-[stroke-dashoffset,stroke] duration-[var(--tone-dur-panel)] ease-[var(--tone-ease-out)]"
             />
           </svg>
-          <span className="font-semibold">{pct}%</span>
-          <span className="text-[var(--tone-ink-muted)]">
-            {formatCompactTokens(usedTokens)} / {formatCompactTokens(maxTokens)}
-          </span>
-          {estimatedCostUsd !== undefined && (
-            <span className="hidden border-s border-[var(--tone-border)] ps-2 text-[var(--tone-ink-muted)] sm:inline">
-              ${estimatedCostUsd.toFixed(3)}
-            </span>
-          )}
+          <span className="text-[var(--tone-ink-secondary)]">{l0StatusLabel}</span>
+          <span className="font-semibold text-[var(--tone-ink)]">{gauge.pct}%</span>
         </button>
       }
     >
       <div className="space-y-3">
-        <div className="flex items-center justify-between gap-2">
-          <span
-            style={{ fontSize: "var(--tone-text-caption)" }}
-            className="font-semibold text-[var(--tone-ink)]"
-          >
-            {isZh ? "上下文用量" : "Context Usage"}
-          </span>
-          {model && (
+        {/* L1 Human Status Copy */}
+        <div className="space-y-1">
+          <div className="flex items-center justify-between gap-2">
             <span
-              style={{ fontFamily: "var(--tone-font-mono)", fontSize: "var(--tone-text-sm)" }}
-              className="inline-flex items-center rounded-[var(--tone-radius-sm)] bg-[var(--tone-bg-muted)] px-1.5 py-0.5 text-[var(--tone-ink-secondary)]"
+              style={{ fontSize: "var(--tone-text-caption)" }}
+              className="font-semibold text-[var(--tone-ink)]"
             >
-              {model}
+              {l0StatusLabel}
             </span>
-          )}
-        </div>
-
-        {/* Segmented Proportion Bar (GPU-composited cumulative scaleX layers) */}
-        <div className="relative h-2 w-full overflow-hidden rounded-[var(--tone-radius-pill)] bg-[var(--tone-bg-muted)]">
-          {(() => {
-            let acc = 0;
-            const layers = segs.map((s) => {
-              acc += Math.max(0, s.tokens / Math.max(1, maxTokens));
-              return { id: s.id, color: s.color, ratio: Math.min(1, acc) };
-            });
-            return layers.reverse().map((layer) => (
-              <span
-                key={layer.id}
-                style={{
-                  transform: `scaleX(${layer.ratio})`,
-                  transformOrigin: "left center",
-                  backgroundColor: layer.color,
-                }}
-                className="absolute inset-0 transition-transform duration-[var(--tone-dur-panel)] ease-[var(--tone-ease-out)]"
-              />
-            ));
-          })()}
-        </div>
-
-        {/* Breakdown Rows */}
-        <div className="space-y-1.5">
-          {segs.map((s) => (
-            <div
-              key={s.id}
+            <span
               style={{ fontSize: "var(--tone-text-sm)" }}
-              className="tone-tabular flex items-center justify-between text-[var(--tone-ink-secondary)]"
+              className="tone-tabular font-semibold text-[var(--tone-ink)]"
             >
-              <span className="inline-flex items-center gap-2">
-                <span className="h-2 w-2 rounded-full" style={{ backgroundColor: s.color }} />
-                <span>{s.label}</span>
-              </span>
-              <span className="font-medium text-[var(--tone-ink)]">
-                {formatCompactTokens(s.tokens)}
-              </span>
-            </div>
-          ))}
+              {gauge.pct}%
+            </span>
+          </div>
+          <p style={{ fontSize: "var(--tone-text-xs)" }} className="text-[var(--tone-ink-muted)]">
+            {compactStatusCopy}
+          </p>
         </div>
 
-        {/* Bottom Telemetry Strip */}
-        {(cacheHitRate !== undefined ||
-          estimatedCostUsd !== undefined ||
-          tokensPerSec !== undefined) && (
-          <div className="grid grid-cols-3 gap-2 border-t border-[var(--tone-border)] pt-2.5 text-center">
-            {cacheHitRate !== undefined && (
-              <div>
-                <div
-                  style={{ fontSize: "var(--tone-text-sm)" }}
-                  className="text-[var(--tone-ink-muted)]"
-                >
-                  {isZh ? "缓存命中" : "Cache"}
-                </div>
-                <div
-                  style={{ fontSize: "var(--tone-text-caption)" }}
-                  className="tone-tabular font-semibold text-[var(--tone-ink)]"
-                >
-                  {normalizePct(cacheHitRate)}%
-                </div>
-              </div>
+        {/* L1 Segmented Proportion Bar with Honest Auto-Compact Trigger Line Marker */}
+        <div className="relative h-2 w-full rounded-[var(--tone-radius-pill)] bg-[var(--tone-bg-muted)]">
+          <div className="relative h-full w-full overflow-hidden rounded-[var(--tone-radius-pill)]">
+            {(() => {
+              let acc = 0;
+              const layers = segs.map((s) => {
+                acc += Math.max(0, s.tokens / Math.max(1, maxTokens));
+                return { id: s.id, color: s.color, ratio: Math.min(1, acc) };
+              });
+              return layers.reverse().map((layer) => (
+                <span
+                  key={layer.id}
+                  style={{
+                    transform: `scaleX(${layer.ratio})`,
+                    transformOrigin: "left center",
+                    backgroundColor: layer.color,
+                  }}
+                  className="absolute inset-0 transition-transform duration-[var(--tone-dur-panel)] ease-[var(--tone-ease-out)]"
+                />
+              ));
+            })()}
+          </div>
+          <span
+            data-slot="compact-trigger-marker"
+            data-trigger-pct={gauge.triggerPct}
+            style={{ left: `${gauge.triggerPct}%` }}
+            aria-hidden="true"
+            className="pointer-events-none absolute top-[-2px] bottom-[-2px] z-10 w-[2px] -translate-x-1/2 rounded-[var(--tone-radius-pill)] bg-[var(--tone-danger)]"
+          />
+        </div>
+
+        {/* L1 One-Click Actions */}
+        {(onCompact || onOpenTray) && (
+          <div className="space-y-1.5">
+            {onCompact && (
+              <ToneButton
+                variant="secondary"
+                size="sm"
+                onClick={() => {
+                  triggerToneHaptic("selection");
+                  triggerToneSound("tick");
+                  onCompact();
+                }}
+                className="w-full justify-center"
+              >
+                <Minimize2 size={12} strokeWidth={TONE_ICON_STROKE} absoluteStrokeWidth />
+                <span>{resolvedCompactLabel}</span>
+              </ToneButton>
             )}
-            {estimatedCostUsd !== undefined && (
-              <div>
-                <div
-                  style={{ fontSize: "var(--tone-text-sm)" }}
-                  className="text-[var(--tone-ink-muted)]"
-                >
-                  {isZh ? "预估费用" : "Cost"}
-                </div>
-                <div
-                  style={{ fontSize: "var(--tone-text-caption)" }}
-                  className="tone-tabular font-semibold text-[var(--tone-ink)]"
-                >
-                  ${estimatedCostUsd.toFixed(3)}
-                </div>
-              </div>
-            )}
-            {tokensPerSec !== undefined && (
-              <div>
-                <div
-                  style={{ fontSize: "var(--tone-text-sm)" }}
-                  className="text-[var(--tone-ink-muted)]"
-                >
-                  {isZh ? "吞吐" : "Speed"}
-                </div>
-                <div
-                  style={{ fontSize: "var(--tone-text-caption)" }}
-                  className="tone-tabular font-semibold text-[var(--tone-ink)]"
-                >
-                  {tokensPerSec} t/s
-                </div>
-              </div>
+            {onOpenTray && (
+              <ToneButton
+                variant="ghost"
+                size="sm"
+                onClick={() => {
+                  triggerToneHaptic("selection");
+                  triggerToneSound("tick");
+                  onOpenTray();
+                }}
+                className="w-full justify-center"
+              >
+                <SlidersHorizontal size={12} strokeWidth={TONE_ICON_STROKE} absoluteStrokeWidth />
+                <span>{isZh ? "管理对话记忆" : "Manage conversation memory"}</span>
+              </ToneButton>
             )}
           </div>
         )}
 
-        {onOpenTray && (
-          <div className="border-t border-[var(--tone-border)] pt-2.5">
-            <ToneButton
-              variant="secondary"
-              size="sm"
-              onClick={() => {
-                triggerToneHaptic("selection");
-                triggerToneSound("tick");
-                onOpenTray();
-              }}
-              className="w-full justify-center"
-            >
-              <SlidersHorizontal size={12} strokeWidth={TONE_ICON_STROKE} absoluteStrokeWidth />
-              <span>{isZh ? "管理上下文预算" : "Manage context budget"}</span>
-            </ToneButton>
-          </div>
-        )}
+        {/* L2 Technical Diagnostics (Collapsed by Default) */}
+        <div className="border-t border-[var(--tone-border)] pt-2">
+          <ToneL2Disclosure
+            defaultOpen={false}
+            locale={activeLocale}
+            label={isZh ? "技术详情" : "Technical details"}
+          >
+            {model && (
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[var(--tone-ink-muted)]">{isZh ? "模型" : "Model"}</span>
+                <span
+                  style={{ fontFamily: "var(--tone-font-mono)", fontSize: "var(--tone-text-xs)" }}
+                  className="inline-flex items-center rounded-[var(--tone-radius-sm)] bg-[var(--tone-bg-muted)] px-1.5 py-0.5 text-[var(--tone-ink-secondary)]"
+                >
+                  {model}
+                </span>
+              </div>
+            )}
+
+            <div className="space-y-1.5">
+              {segs.map((s) => (
+                <div
+                  key={s.id}
+                  style={{ fontSize: "var(--tone-text-xs)" }}
+                  className="tone-tabular flex items-center justify-between text-[var(--tone-ink-secondary)]"
+                >
+                  <span className="inline-flex items-center gap-2">
+                    <span className="h-2 w-2 rounded-full" style={{ backgroundColor: s.color }} />
+                    <span>{s.label}</span>
+                  </span>
+                  <span className="font-medium text-[var(--tone-ink)]">
+                    {formatCompactTokens(s.tokens)}
+                  </span>
+                </div>
+              ))}
+              {outputReserve !== undefined && outputReserve > 0 && (
+                <div
+                  style={{ fontSize: "var(--tone-text-xs)" }}
+                  className="tone-tabular flex items-center justify-between text-[var(--tone-ink-muted)]"
+                >
+                  <span>{isZh ? "输出预留" : "Output reserve"}</span>
+                  <span className="font-medium text-[var(--tone-ink)]">
+                    {formatCompactTokens(outputReserve)}
+                  </span>
+                </div>
+              )}
+            </div>
+
+            {(cacheHitRate !== undefined ||
+              estimatedCostUsd !== undefined ||
+              tokensPerSec !== undefined) && (
+              <div className="grid grid-cols-3 gap-2 border-t border-[var(--tone-border-subtle)] pt-2 text-center">
+                {cacheHitRate !== undefined && (
+                  <div>
+                    <div
+                      style={{ fontSize: "var(--tone-text-xs)" }}
+                      className="text-[var(--tone-ink-muted)]"
+                    >
+                      {isZh ? "缓存命中" : "Cache"}
+                    </div>
+                    <div
+                      style={{ fontSize: "var(--tone-text-sm)" }}
+                      className="tone-tabular font-semibold text-[var(--tone-ink)]"
+                    >
+                      {normalizePct(cacheHitRate)}%
+                    </div>
+                  </div>
+                )}
+                {estimatedCostUsd !== undefined && (
+                  <div>
+                    <div
+                      style={{ fontSize: "var(--tone-text-xs)" }}
+                      className="text-[var(--tone-ink-muted)]"
+                    >
+                      {isZh ? "预估费用" : "Cost"}
+                    </div>
+                    <div
+                      style={{ fontSize: "var(--tone-text-sm)" }}
+                      className="tone-tabular font-semibold text-[var(--tone-ink)]"
+                    >
+                      ${estimatedCostUsd.toFixed(3)}
+                    </div>
+                  </div>
+                )}
+                {tokensPerSec !== undefined && (
+                  <div>
+                    <div
+                      style={{ fontSize: "var(--tone-text-xs)" }}
+                      className="text-[var(--tone-ink-muted)]"
+                    >
+                      {isZh ? "吞吐" : "Speed"}
+                    </div>
+                    <div
+                      style={{ fontSize: "var(--tone-text-sm)" }}
+                      className="tone-tabular font-semibold text-[var(--tone-ink)]"
+                    >
+                      {tokensPerSec} t/s
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+          </ToneL2Disclosure>
+        </div>
       </div>
     </TonePopover>
   );
