@@ -8,6 +8,7 @@ import { ToneCopyButton } from "@/components/ui/copy-button";
 import { ToneGlass } from "@/components/ui/glass";
 import { TONE_ICON_STROKE } from "@/components/ui/icon-constants";
 import { ToneSpinner } from "@/components/ui/spinner";
+import { resolveSendKey } from "@/components/ui/thread-state-ledger";
 import { toneCn } from "@/lib/tone-cn";
 import { isToneZhLocale, type ToneLocale, triggerToneSound } from "@/lib/tone-format";
 import { triggerToneHaptic, useToneLocale, useToneMotionMode } from "@/lib/tone-runtime";
@@ -35,6 +36,10 @@ export interface ToneMessageBranch {
 
 export interface ToneChatThreadMessage {
   id: string;
+  /** Stable client-generated key preserved across optimistic -> server ID promotion. */
+  clientSendKey?: string;
+  /** Optional optimistic message ID used as fallback stable key. */
+  optimisticId?: string;
   role: "user" | "assistant" | "system";
   author?: string;
   timestamp?: string;
@@ -600,7 +605,7 @@ export function ToneChatThread({
                   msg.feedback !== undefined ? msg.feedback : (internalFeedback[msg.id] ?? null);
                 return (
                   <ToneChatMessageRow
-                    key={msg.id}
+                    key={resolveSendKey(msg)}
                     msg={msg}
                     isMsgStreaming={isMsgStreaming}
                     feedback={fb}
