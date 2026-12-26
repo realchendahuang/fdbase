@@ -8,6 +8,8 @@
  * Exports:
  * - All 22 official Tone UI AI workbench primitives + `TONE_AI_OFFICIAL_SLUGS` + `useAiStream`
  * - PR-04 `ThreadStateLedger`, `SendKey`, snapshot & turn-completion guards, `TONE_UX_TIMINGS`
+ * - PR-07 `ToneClarificationCard`, `ToneApprovalStickyToast`, upgraded `TonePromptComposer`,
+ *   `ToneApprovalCard`, `ToneTokenMeter` & atomic `@` / What-If helpers (via `tone/ai.tsx`)
  * - PR-08 60fps `SubRowViewportCuller`, `ToneActivityRail`, `ToneThreadMinimap`,
  *   `SideChatPanel`, `SelectionFloatingToolbar`, `AttentionSidebar`
  * - `HubContextProviderHost`, `HubToolRendererHost`, `HubSlotErrorBoundary`

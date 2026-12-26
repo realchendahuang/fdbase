@@ -6079,6 +6079,54 @@
         ],
         "type": "object"
       },
+      "ContextRefItem": {
+        "additionalProperties": false,
+        "properties": {
+          "entity_id": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "metadata": {
+            "additionalProperties": {},
+            "type": "object"
+          },
+          "restricted_fields_masked": {
+            "type": "boolean"
+          },
+          "snippet": {
+            "type": "string"
+          },
+          "space_id": {
+            "type": "string"
+          },
+          "space_slug": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "uri": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "entity_id",
+          "kind",
+          "label",
+          "title",
+          "uri"
+        ],
+        "type": "object"
+      },
       "CostLedger": {
         "additionalProperties": false,
         "properties": {
@@ -23870,6 +23918,68 @@
         ],
         "type": "object"
       },
+      "RefSearchResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "$schema": {
+            "description": "A URL to the JSON Schema for this object.",
+            "examples": [
+              "https://example.com/schemas/RefSearchResponse.json"
+            ],
+            "format": "uri",
+            "readOnly": true,
+            "type": "string"
+          },
+          "caller_principals": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "channel_visibility": {
+            "type": "string"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/ContextRefItem"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "query": {
+            "type": "string"
+          },
+          "space_slug": {
+            "type": "string"
+          },
+          "total": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "visibility_notice": {
+            "type": "string"
+          },
+          "visibility_scope": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "query",
+          "space_slug",
+          "channel_visibility",
+          "visibility_scope",
+          "visibility_notice",
+          "caller_principals",
+          "total",
+          "items"
+        ],
+        "type": "object"
+      },
       "RefineResult": {
         "additionalProperties": false,
         "properties": {
@@ -38818,6 +38928,82 @@
         "summary": "Retry a failed or dead-lettered writeback outbox item",
         "tags": [
           "Connectors"
+        ]
+      }
+    },
+    "/api/v1/context/refs/search": {
+      "get": {
+        "operationId": "search-context-refs",
+        "parameters": [
+          {
+            "explode": false,
+            "in": "query",
+            "name": "q",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "explode": false,
+            "in": "query",
+            "name": "space_slug",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "explode": false,
+            "in": "query",
+            "name": "channel_visibility",
+            "schema": {
+              "default": "private",
+              "type": "string"
+            }
+          },
+          {
+            "explode": false,
+            "in": "query",
+            "name": "kind",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "explode": false,
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "default": 20,
+              "format": "int64",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefSearchResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "Search contextual @-reference candidates across KB, tables, ontology, skills, and MCP with DECISIONS #20 public-channel guard",
+        "tags": [
+          "Context"
         ]
       }
     },
