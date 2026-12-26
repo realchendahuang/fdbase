@@ -20,6 +20,7 @@ import (
 	apiagent "github.com/fdbase/fdbase/server/internal/api/agent"
 	apiapprovals "github.com/fdbase/fdbase/server/internal/api/approvals"
 	apiauth "github.com/fdbase/fdbase/server/internal/api/auth"
+	apicontext "github.com/fdbase/fdbase/server/internal/api/context"
 	apiext "github.com/fdbase/fdbase/server/internal/api/extensions"
 	apifabric "github.com/fdbase/fdbase/server/internal/api/fabric"
 	apigateway "github.com/fdbase/fdbase/server/internal/api/gateway"
@@ -293,6 +294,7 @@ func BuildControlPlaneRouter(rt ControlPlaneRuntime) (chi.Router, huma.API) {
 			OnAuthRevoked: onOpsAuthRevoked, ProbeChannels: probeChannels, ProbeASR: probeASR,
 		},
 		&apisearch.Handler{Service: searchSvc},
+		&apicontext.Handler{Auth: rt.AuthSvc, Store: rt.Store, Service: &contextRefSearchAdapter{rt: rt}},
 		&apimcp.Handler{Service: mcpSvc},
 		agentHandler,
 	}
@@ -492,4 +494,68 @@ func buildHACallbacks(rt ControlPlaneRuntime, authEvents *auth.EventHub, compute
 			}()
 		},
 	}
+}
+
+type contextRefSearchAdapter struct {
+	rt ControlPlaneRuntime
+}
+
+func (a *contextRefSearchAdapter) SearchRefs(ctx context.Context, req apicontext.RefSearchRequest) (*apicontext.RefSearchResponse, error) {
+	if a == nil {
+		return nil, errors.New("context ref search adapter unavailable")
+	}
+	svc := &compose.ContextRefSearchService{
+		Auth:        a.rt.AuthSvc,
+		Store:       a.rt.Store,
+		ExtRegistry: a.rt.ExtRegistry,
+		Container:   a.rt.CordisContainer,
+	}
+	if a.rt.CordisContainer != nil {
+		svc.ToolRegistry = a.rt.CordisContainer.Tools()
+		svc.SearchRegistry = a.rt.CordisContainer.Search()
+		svc.KBSearch, _ = extruntime.LookupOne(a.rt.CordisContainer, CapKBSearch)
+		svc.KBVFS, _ = extruntime.LookupOne(a.rt.CordisContainer, CapKBVFS)
+		svc.Tables, _ = extruntime.LookupOne(a.rt.CordisContainer, CapTablesStore)
+		svc.Ontology, _ = extruntime.LookupOne(a.rt.CordisContainer, CapOntologyService)
+		svc.DevStudio, _ = extruntime.LookupOne(a.rt.CordisContainer, CapDevStudioService)
+	}
+	res, err := svc.Search(ctx, compose.ContextRefSearchInput{
+		Query:             req.Query,
+		RawQuery:          req.RawQuery,
+		SpaceSlug:         req.SpaceSlug,
+		SpaceID:           req.SpaceID,
+		ChannelVisibility: req.ChannelVisibility,
+		Kinds:             req.Kinds,
+		Limit:             req.Limit,
+		Principal:         req.Principal,
+	})
+	if err != nil {
+		return nil, err
+	}
+	out := &apicontext.RefSearchResponse{
+		Query:             res.Query,
+		SpaceSlug:         res.SpaceSlug,
+		ChannelVisibility: res.ChannelVisibility,
+		VisibilityScope:   res.VisibilityScope,
+		VisibilityNotice:  res.VisibilityNotice,
+		CallerPrincipals:  res.CallerPrincipals,
+		Total:             res.Total,
+		Items:             make([]apicontext.ContextRefItem, 0, len(res.Items)),
+	}
+	for _, it := range res.Items {
+		out.Items = append(out.Items, apicontext.ContextRefItem{
+			ID:                     it.ID,
+			EntityID:               it.EntityID,
+			Kind:                   it.Kind,
+			Label:                  it.Label,
+			Title:                  it.Title,
+			URI:                    it.URI,
+			SpaceID:                it.SpaceID,
+			SpaceSlug:              it.SpaceSlug,
+			Snippet:                it.Snippet,
+			RestrictedFieldsMasked: it.RestrictedFieldsMasked,
+			Metadata:               it.Metadata,
+		})
+	}
+	return out, nil
 }
