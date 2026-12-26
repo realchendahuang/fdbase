@@ -34,9 +34,7 @@ FDBase 采用与 Dify / FastGPT 同源的 **「改良版 Apache-2.0（FDBase Ope
 | `fdbase/ios`（iOS 纯原生端） | **FDBase Open Source License** | Apache-2.0 + 商业附加条款 |
 | `fdbase/android`（Android 纯原生端） | **FDBase Open Source License** | Apache-2.0 + 商业附加条款 |
 | `fdbase/fdbase` 下的 `server/pkg/extsdk`、`sdk/ts`、`sdk/python` | **纯 Apache-2.0** | 生态扩展地基，允许任意开源或闭源商用扩展 |
-| `fdbase/plugins`、`fdbase/templates`、`fdbase/registry` | **纯 Apache-2.0** | 官方外部代码插件矩阵、零代码模板/主题包与 Ed25519 签名静态索引源 |
-| `fdbase/workspace-suite`（可选垂直办公套件） | **纯 Apache-2.0** | 外迁的可选办公扩展套件（`calendar`/`meetings`/`projects`/`hub-chat`） |
-| `fdbase/open-office-kit`（宿主无关文档 IR 与双向转换库） | **纯 Apache-2.0** | 宽松许可文档 IR（`fdb.docir/v2`）、双向转换与富交互创作开源组件 |
+| `fdbase/plugins`（统一官方生态总仓） | **纯 Apache-2.0** | 53 款官方外部插件（含协同办公边车套件）、`officekit/` 宿主无关文档 IR/转换库、零代码 `templates/` & `themes/` 与 Ed25519 签名 `registry/` 索引源 |
 | `fdbase/site`（官网与品牌资产/边缘分发网关） | **All Rights Reserved** | 宁波星核创智科技有限公司保留所有权利 |
 
 ---
@@ -59,7 +57,7 @@ FDBase 采用与 Dify / FastGPT 同源的 **「改良版 Apache-2.0（FDBase Ope
 
 FDBase (`fdbase/fdbase`, `fdbase/desktop`, `fdbase/ios`, and `fdbase/android`) is distributed under the **FDBase Open Source License** (Apache License 2.0 with Additional Conditions) by **Ningbo Xinghe Chuangzhi Technology Co., Ltd.**
 
-- **Free to use**: Personal use, single-organization internal enterprise self-hosting (unlimited internal users/Spaces), single-tenant public reading portals (`/api/v1/public/portal/*`) & scoped external guest collaboration (with `Powered by FDBase` preserved), custom themes/skins (pure CSS token theming & organization name while keeping official branding intact), single-client deployment & consulting services (with official branding preserved), headless API usage without official frontends (single-tenant), and building open-source or proprietary external extensions via the pure **Apache-2.0** SDKs and ecosystem repos (`server/pkg/extsdk`, `sdk/ts`, `sdk/python`, `fdbase/plugins`, `fdbase/templates`, `fdbase/registry`, `fdbase/workspace-suite`, `fdbase/open-office-kit`).
+- **Free to use**: Personal use, single-organization internal enterprise self-hosting (unlimited internal users/Spaces), single-tenant public reading portals (`/api/v1/public/portal/*`) & scoped external guest collaboration (with `Powered by FDBase` preserved), custom themes/skins (pure CSS token theming & organization name while keeping official branding intact), single-client deployment & consulting services (with official branding preserved), headless API usage without official frontends (single-tenant), and building open-source or proprietary external extensions via the pure **Apache-2.0** SDKs and ecosystem repo (`server/pkg/extsdk`, `sdk/ts`, `sdk/python`, `fdbase/plugins` including `officekit/`, `templates/`, `themes/`, and `registry/`).
 - **Commercial license required**: Removing, hiding, or replacing `FDBase` / `Powered by FDBase` branding in official UIs or public portals (commercial white-labeling, distinct from free theming/skinning), operating multi-tenant SaaS or hosted cloud services for multiple independent organizations, or repackaging/reselling FDBase as a competitive platform or OEM appliance.
 
 Contact `business@fdbase.com` for commercial licensing inquiries.
