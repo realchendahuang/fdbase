@@ -593,3 +593,163 @@ type ChannelInboundConversationResult struct {
 type ChannelConversationSink interface {
 	RecordChannelInbound(ctx context.Context, in ChannelInboundConversationInput) (ChannelInboundConversationResult, error)
 }
+
+// Sentinel errors and canonical constants for ADR-0017 L2 SSE, Steer, Clarify, and What-If SPIs.
+var (
+	ErrRunAlreadyTerminal = errors.New("agent: run already in terminal state")
+	ErrClarifyNotPending  = errors.New("agent: clarify question not pending")
+	ErrClarifyForbidden   = errors.New("agent: only the run initiator may answer clarify question")
+)
+
+const (
+	// ApprovalCancelReasonSteer is the canonical audit reason recorded when Phase C Steer
+	// cancels a pending HITL approval request (never auto-approving).
+	ApprovalCancelReasonSteer = "cancelled_by_steer"
+
+	// Canonical L2 Agent Run SSE event types.
+	StreamEventThinkingDelta     = "thinking.delta"
+	StreamEventTextDelta         = "text.delta"
+	StreamEventToolStart         = "tool.start"
+	StreamEventToolUpdate        = "tool.update"
+	StreamEventToolEnd           = "tool.end"
+	StreamEventStatus            = "status"
+	StreamEventContextCompacted  = "context.compacted"
+	StreamEventSteerAccepted     = "steer.accepted"
+	StreamEventClarifyRequested  = "clarify.requested"
+	StreamEventClarifyAnswered   = "clarify.answered"
+	StreamEventApprovalRequested = "approval.requested"
+	StreamEventSubagentPromoted  = "subagent.promoted"
+	StreamEventBufferGap         = "buffer.gap"
+	StreamEventRunTerminal       = "run.terminal"
+
+	// Canonical terminal frame reasons emitted on StreamEventRunTerminal.
+	TerminalReasonCompleted = "completed"
+	TerminalReasonAborted   = "aborted"
+	TerminalReasonError     = "error"
+	TerminalReasonReset     = "reset"
+
+	// Canonical server-authoritative Steer modes.
+	SteerModeInterrupt       = "interrupt"
+	SteerModeAppend          = "append"
+	SteerModePromoteSubagent = "promote_subagent"
+)
+
+// AgentStreamEnvelope is the wire payload serialized inside each L2 SSE `data:` frame.
+type AgentStreamEnvelope struct {
+	Seq       int64           `json:"seq"`
+	RunID     string          `json:"run_id"`
+	Type      string          `json:"type"`
+	Reason    string          `json:"reason,omitempty"`
+	Timestamp time.Time       `json:"timestamp"`
+	Payload   json.RawMessage `json:"payload,omitempty"`
+	Truncated bool            `json:"truncated,omitempty"`
+}
+
+// SteerRunRequest carries a mid-flight steer instruction for an active AgentRun.
+type SteerRunRequest struct {
+	Mode              string `json:"mode,omitempty"`
+	Content           string `json:"content,omitempty"`
+	ClientSendKey     string `json:"client_send_key"`
+	PromoteSubagentID string `json:"promote_subagent_id,omitempty"`
+}
+
+// SteerRunResponse summarizes the server-authoritative handling of a SteerRunRequest.
+type SteerRunResponse struct {
+	Accepted             bool     `json:"accepted"`
+	Deduplicated         bool     `json:"deduplicated,omitempty"`
+	RunID                string   `json:"run_id"`
+	Phase                string   `json:"phase"`
+	CancelledApprovalIDs []string `json:"cancelled_approval_ids,omitempty"`
+	QueueDepth           int      `json:"queue_depth"`
+}
+
+// ClarifyQuestionOption represents a selectable option for a single/multi-select clarify prompt.
+type ClarifyQuestionOption struct {
+	ID          string `json:"id"`
+	Label       string `json:"label"`
+	Description string `json:"description,omitempty"`
+}
+
+// ClarifyQuestionItem defines one structured question presented to the run initiator.
+type ClarifyQuestionItem struct {
+	ID       string                  `json:"id"`
+	Prompt   string                  `json:"prompt"`
+	Kind     string                  `json:"kind"` // single_select | multi_select | free_text
+	Required bool                    `json:"required,omitempty"`
+	Options  []ClarifyQuestionOption `json:"options,omitempty"`
+}
+
+// ClarifyQuestion is emitted when an active run suspends awaiting structured user clarification.
+type ClarifyQuestion struct {
+	QuestionID string                `json:"question_id"`
+	RunID      string                `json:"run_id"`
+	Title      string                `json:"title,omitempty"`
+	Items      []ClarifyQuestionItem `json:"items"`
+	CreatedAt  time.Time             `json:"created_at"`
+	ExpiresAt  *time.Time            `json:"expires_at,omitempty"`
+}
+
+// ClarifyAnswerRequest submits the run initiator's structured answers to a pending ClarifyQuestion.
+type ClarifyAnswerRequest struct {
+	Answers map[string]any `json:"answers"`
+}
+
+// ClarifyAnswerResponse confirms acceptance of a clarify answer.
+type ClarifyAnswerResponse struct {
+	Accepted   bool   `json:"accepted"`
+	RunID      string `json:"run_id"`
+	QuestionID string `json:"question_id"`
+}
+
+// FieldDiffPreview summarizes a single property change predicted by What-If simulation.
+type FieldDiffPreview struct {
+	ObjectType string `json:"object_type,omitempty"`
+	ObjectID   string `json:"object_id,omitempty"`
+	Kind       string `json:"kind,omitempty"`
+	Field      string `json:"field,omitempty"`
+	Before     any    `json:"before,omitempty"`
+	After      any    `json:"after,omitempty"`
+}
+
+// ActionImpactPreview captures a read-only, zero-DB-write What-If simulation summary
+// attached to HITL approval context_summary before human confirmation.
+type ActionImpactPreview struct {
+	Namespace        string             `json:"namespace,omitempty"`
+	ActionType       string             `json:"action_type,omitempty"`
+	Valid            bool               `json:"valid"`
+	RequiresApproval bool               `json:"requires_approval,omitempty"`
+	ApproverRoles    []string           `json:"approver_roles,omitempty"`
+	AffectedObjects  int                `json:"affected_objects"`
+	Diffs            []FieldDiffPreview `json:"diffs,omitempty"`
+	ValidationErrors []string           `json:"validation_errors,omitempty"`
+	DurationMicros   int64              `json:"duration_micros,omitempty"`
+	Unavailable      bool               `json:"unavailable,omitempty"`
+	Error            string             `json:"error,omitempty"`
+}
+
+// ApprovalImpactPreviewRequest supplies scoped identity and action parameters for What-If preview.
+type ApprovalImpactPreviewRequest struct {
+	OrgID        string
+	SpaceID      string
+	SpaceSlug    string
+	UserID       string
+	UserRole     string
+	DepartmentID string
+	Namespace    string
+	ActionType   string
+	Parameters   map[string]any
+}
+
+// ApprovalImpactPreviewer is the Layer 2 dependency-inversion SPI allowing runtime/agent
+// and HITL approvers to request zero-DB-write What-If impact previews without importing
+// internal/modules/ontology.
+type ApprovalImpactPreviewer interface {
+	PreviewActionImpact(ctx context.Context, req ApprovalImpactPreviewRequest) (*ActionImpactPreview, error)
+}
+
+// PendingApprovalCanceller is the Layer 2 dependency-inversion SPI allowing Phase C Steer
+// in runtime/agent to cancel pending HITL approvals with an explicit reason without
+// importing internal/core/approvals.
+type PendingApprovalCanceller interface {
+	CancelPendingApproval(ctx context.Context, approvalID, actor, reason string) error
+}

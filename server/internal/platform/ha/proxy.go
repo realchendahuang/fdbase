@@ -23,6 +23,12 @@ const (
 
 	// InternalRunCancelPath is the HMAC-authenticated internal endpoint for direct peer run cancellation.
 	InternalRunCancelPath = "/api/v1/internal/cluster/runs/cancel"
+	// InternalRunEventsPath is the HMAC-authenticated internal endpoint for owner-node SSE stream forwarding.
+	InternalRunEventsPath = "/api/v1/internal/cluster/runs/{run_id}/events"
+	// InternalRunSteerPath is the HMAC-authenticated internal endpoint for forwarding run steer commands to the owner node.
+	InternalRunSteerPath = "/api/v1/internal/cluster/runs/steer"
+	// InternalRunClarifyPath is the HMAC-authenticated internal endpoint for forwarding clarify answers to the owner node.
+	InternalRunClarifyPath = "/api/v1/internal/cluster/runs/clarify"
 	// InternalNodeDispatchPath streams remote compute-node run.dispatch events over HMAC-authenticated HTTP SSE.
 	InternalNodeDispatchPath = "/api/v1/internal/cluster/compute-nodes/dispatch"
 	// InternalNodeCancelPath forwards compute-node run.cancel directly to the control-plane peer holding the WS.
@@ -214,6 +220,91 @@ func DoSignedPeerJSON(
 		httpClient = &http.Client{Timeout: 0}
 	}
 	return doSignedPeerJSON(ctx, targetBaseURL, path, payload, currentNodeID, currentNodeID, currentNodeID != "", clusterSecret, httpClient)
+}
+
+// BuildInternalRunEventsPath builds the concrete internal peer path for an agent run's SSE stream.
+func BuildInternalRunEventsPath(runID string) string {
+	return "/api/v1/internal/cluster/runs/" + url.PathEscape(strings.TrimSpace(runID)) + "/events"
+}
+
+// NewInternalRunEventsProxy constructs an unbuffered ReverseProxy that rewrites the request path
+// to the owner node's InternalRunEventsPath, preserves Last-Event-ID, sets loop-detection headers,
+// and signs the rewritten path with HMAC-SHA256.
+func NewInternalRunEventsProxy(
+	targetBaseURL string,
+	runID string,
+	currentNodeID string,
+	targetNodeID string,
+	clusterSecret string,
+	transport http.RoundTripper,
+	onError func(http.ResponseWriter, *http.Request, error),
+) (*httputil.ReverseProxy, error) {
+	proxy, err := NewSSEPeerProxy(targetBaseURL, currentNodeID, targetNodeID, clusterSecret, transport, onError)
+	if err != nil {
+		return nil, err
+	}
+	baseRewrite := proxy.Rewrite
+	targetPath := BuildInternalRunEventsPath(runID)
+	proxy.Rewrite = func(pr *httputil.ProxyRequest) {
+		baseRewrite(pr)
+		pr.Out.URL.Path = targetPath
+		pr.Out.URL.RawPath = ""
+		// Re-sign after rewriting URL.Path because SignRequest covers r.URL.Path.
+		SignRequest(pr.Out, currentNodeID, clusterSecret, time.Now().UTC())
+	}
+	return proxy, nil
+}
+
+// InternalSteerRequest is the JSON payload forwarded to a peer's InternalRunSteerPath.
+type InternalSteerRequest struct {
+	RunID             string `json:"run_id"`
+	CallerUserID      string `json:"caller_user_id,omitempty"`
+	Mode              string `json:"mode,omitempty"`
+	Content           string `json:"content,omitempty"`
+	ClientSendKey     string `json:"client_send_key"`
+	PromoteSubagentID string `json:"promote_subagent_id,omitempty"`
+}
+
+// SendInternalSteer forwards a mid-flight steer command to the run's owner_node with HMAC auth.
+// Caller is responsible for closing resp.Body.
+func SendInternalSteer(
+	ctx context.Context,
+	targetBaseURL string,
+	payload InternalSteerRequest,
+	currentNodeID string,
+	clusterSecret string,
+	client *http.Client,
+) (*http.Response, error) {
+	httpClient := client
+	if httpClient == nil {
+		httpClient = &http.Client{Timeout: 5 * time.Second}
+	}
+	return doSignedPeerJSON(ctx, targetBaseURL, InternalRunSteerPath, payload, currentNodeID, currentNodeID, currentNodeID != "", clusterSecret, httpClient)
+}
+
+// InternalClarifyRequest is the JSON payload forwarded to a peer's InternalRunClarifyPath.
+type InternalClarifyRequest struct {
+	RunID        string         `json:"run_id"`
+	QuestionID   string         `json:"question_id"`
+	CallerUserID string         `json:"caller_user_id,omitempty"`
+	Answers      map[string]any `json:"answers"`
+}
+
+// SendInternalClarify forwards a clarify answer to the run's owner_node with HMAC auth.
+// Caller is responsible for closing resp.Body.
+func SendInternalClarify(
+	ctx context.Context,
+	targetBaseURL string,
+	payload InternalClarifyRequest,
+	currentNodeID string,
+	clusterSecret string,
+	client *http.Client,
+) (*http.Response, error) {
+	httpClient := client
+	if httpClient == nil {
+		httpClient = &http.Client{Timeout: 5 * time.Second}
+	}
+	return doSignedPeerJSON(ctx, targetBaseURL, InternalRunClarifyPath, payload, currentNodeID, currentNodeID, currentNodeID != "", clusterSecret, httpClient)
 }
 
 func doSignedPeerJSON(

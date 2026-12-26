@@ -101,6 +101,7 @@ func WithStaleRunTimeout(d time.Duration) ServiceOption {
 	}
 }
 
+
 type activeHeadlessRun struct {
 	runID        string
 	orgID        string
@@ -110,6 +111,8 @@ type activeHeadlessRun struct {
 	done         chan struct{}
 	releaseLease func()
 	aborted      atomic.Bool
+	ring         *RunEventRing
+	ctrl         *ActiveRunController
 
 	mu     sync.RWMutex
 	output string
@@ -119,19 +122,23 @@ type activeHeadlessRun struct {
 // Service orchestrates headless Agent Execution Kernel runs directly on `agent_runs`
 // without any dependency on `internal/modules/conversations`.
 type Service struct {
-	store             RunStore
-	admission         *memory.Admission
-	runner            Runner
-	registry          *RunnerRegistry
-	bus               drivers.EventBus
-	ownerNode         string
-	runMemoryWeightMB int
-	killSwitchWait    time.Duration
-	heartbeatInterval time.Duration
-	staleRunTimeout   time.Duration
+	store                RunStore
+	admission            *memory.Admission
+	runner               Runner
+	registry             *RunnerRegistry
+	bus                  drivers.EventBus
+	impactPreviewer      ApprovalImpactPreviewer
+	approvalCanceller    PendingApprovalCanceller
+	ownerNode            string
+	runMemoryWeightMB    int
+	killSwitchWait       time.Duration
+	heartbeatInterval    time.Duration
+	staleRunTimeout      time.Duration
+	ringRetainAfterClose time.Duration
 
 	mu           sync.Mutex
 	activeRuns   map[string]*activeHeadlessRun
+	rings        map[string]*RunEventRing
 	subs         []drivers.Subscription
 	reaperCancel context.CancelFunc
 	reaperDone   chan struct{}
@@ -148,14 +155,16 @@ func NewService(store RunStore, admission *memory.Admission, runner Runner, opts
 		host = "local"
 	}
 	s := &Service{
-		store:             store,
-		admission:         admission,
-		runner:            runner,
-		ownerNode:         host,
-		killSwitchWait:    DefaultKillSwitchWait,
-		heartbeatInterval: DefaultHeartbeatInterval,
-		staleRunTimeout:   DefaultStaleRunTimeout,
-		activeRuns:        make(map[string]*activeHeadlessRun),
+		store:                store,
+		admission:            admission,
+		runner:               runner,
+		ownerNode:            host,
+		killSwitchWait:       DefaultKillSwitchWait,
+		heartbeatInterval:    DefaultHeartbeatInterval,
+		staleRunTimeout:      DefaultStaleRunTimeout,
+		ringRetainAfterClose: DefaultRingRetainAfterClose,
+		activeRuns:           make(map[string]*activeHeadlessRun),
+		rings:                make(map[string]*RunEventRing),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -556,10 +565,13 @@ func (s *Service) CreateRun(ctx context.Context, in StartRunInput) (StartRunResu
 		return StartRunResult{}, err
 	}
 
+	ring := NewRunEventRing(run.ID, RunEventRingConfig{})
+	ctrl := NewActiveRunController(run.ID, strings.TrimSpace(actor.UserID), ring, s.approvalCanceller)
 	runCtx, cancel := context.WithCancel(context.Background())
 	if spacePolicy != "" {
 		runCtx = WithSpaceModelPolicy(runCtx, spacePolicy)
 	}
+	runCtx = WithActiveRunController(runCtx, ctrl)
 	active := &activeHeadlessRun{
 		runID:        run.ID,
 		orgID:        orgID,
@@ -568,11 +580,14 @@ func (s *Service) CreateRun(ctx context.Context, in StartRunInput) (StartRunResu
 		cancel:       cancel,
 		done:         make(chan struct{}),
 		releaseLease: releaseLease,
+		ring:         ring,
+		ctrl:         ctrl,
 		status:       RunStatusQueued,
 	}
 
 	s.mu.Lock()
 	s.activeRuns[run.ID] = active
+	s.rings[run.ID] = ring
 	s.mu.Unlock()
 
 	vis := defaultIfEmpty(strings.TrimSpace(in.Visibility), "private")
@@ -638,6 +653,7 @@ func (s *Service) GetRun(ctx context.Context, runID string) (AgentRun, error) {
 	}
 	return s.store.GetRun(ctx, runID)
 }
+
 
 // ListRuns returns runs matching filter.
 func (s *Service) ListRuns(ctx context.Context, filter ListRunsFilter) ([]AgentRun, error) {
@@ -1035,9 +1051,36 @@ func (s *Service) Close(ctx context.Context) error {
 
 func (s *Service) executeRun(runCtx context.Context, active *activeHeadlessRun, req RunRequest) {
 	defer func() {
+		active.mu.RLock()
+		finalStatus := active.status
+		active.mu.RUnlock()
+		if active.ctrl != nil && IsTerminalRunStatus(finalStatus) {
+			active.ctrl.SetPhase(finalStatus)
+		}
+		if active.ring != nil {
+			// Idempotent safety net: ensures subscribers always receive a terminal frame.
+			active.ring.Close(TerminalReasonForStatus(finalStatus), map[string]any{"status": finalStatus})
+		}
+
 		s.mu.Lock()
 		delete(s.activeRuns, active.runID)
+		retain := s.ringRetainAfterClose
+		ringRef := active.ring
+		runID := active.runID
+		if retain <= 0 {
+			delete(s.rings, runID)
+		}
 		s.mu.Unlock()
+
+		if retain > 0 && ringRef != nil {
+			time.AfterFunc(retain, func() {
+				s.mu.Lock()
+				if s.rings[runID] == ringRef {
+					delete(s.rings, runID)
+				}
+				s.mu.Unlock()
+			})
+		}
 
 		active.cancel()
 		if active.releaseLease != nil {
@@ -1051,6 +1094,9 @@ func (s *Service) executeRun(runCtx context.Context, active *activeHeadlessRun, 
 		active.mu.Lock()
 		active.status = status
 		active.mu.Unlock()
+		if active.ctrl != nil {
+			active.ctrl.SetPhase(status)
+		}
 		uCtx, cancel := context.WithTimeout(context.Background(), dbTimeout)
 		defer cancel()
 		_ = s.store.UpdateRunStatus(uCtx, active.runID, status, errMsg)
@@ -1058,6 +1104,9 @@ func (s *Service) executeRun(runCtx context.Context, active *activeHeadlessRun, 
 
 	if active.aborted.Load() || runCtx.Err() != nil {
 		updateStatus(RunStatusAborted, "aborted")
+		if active.ring != nil {
+			active.ring.Close(TerminalReasonForStatus(RunStatusAborted), map[string]any{"status": RunStatusAborted, "error": "aborted"})
+		}
 		s.publishRunFinished(context.Background(), extsdk.AgentRunFinishedPayload{
 			OrgID: req.OrgID, SpaceID: req.SpaceID, SpaceSlug: req.Conversation.SpaceSlug,
 			ConversationID: req.Conversation.ID, RunID: active.runID, Status: RunStatusAborted,
@@ -1078,11 +1127,23 @@ func (s *Service) executeRun(runCtx context.Context, active *activeHeadlessRun, 
 		active.mu.Lock()
 		active.status = RunStatusAborted
 		active.mu.Unlock()
+		if active.ctrl != nil {
+			active.ctrl.SetPhase(RunStatusAborted)
+		}
+		if active.ring != nil {
+			active.ring.Close(TerminalReasonForStatus(RunStatusAborted), map[string]any{"status": RunStatusAborted})
+		}
 		return
 	}
 	active.mu.Lock()
 	active.status = RunStatusRunning
 	active.mu.Unlock()
+	if active.ctrl != nil {
+		active.ctrl.SetPhase(RunStatusRunning)
+	}
+	if active.ring != nil {
+		active.ring.Publish(StreamEventStatus, "", FormatJSON(map[string]any{"status": RunStatusRunning}))
+	}
 
 	hbStop := make(chan struct{})
 	var hbWG sync.WaitGroup
@@ -1113,6 +1174,9 @@ func (s *Service) executeRun(runCtx context.Context, active *activeHeadlessRun, 
 		if ev.Type == RunEventTextDelta && ev.Delta != "" {
 			streamedText.WriteString(ev.Delta)
 		}
+		if active.ring != nil {
+			active.ring.PublishRunEvent(ev)
+		}
 	}
 
 	var (
@@ -1136,6 +1200,9 @@ func (s *Service) executeRun(runCtx context.Context, active *activeHeadlessRun, 
 		active.output = partial
 		active.status = RunStatusAborted
 		active.mu.Unlock()
+		if active.ctrl != nil {
+			active.ctrl.SetPhase(RunStatusAborted)
+		}
 		if partial != "" {
 			uCtx, cancel := context.WithTimeout(context.Background(), dbTimeout)
 			_, _ = s.store.UpdateRunSync(uCtx, UpdateRunSyncInput{
@@ -1147,6 +1214,9 @@ func (s *Service) executeRun(runCtx context.Context, active *activeHeadlessRun, 
 			cancel()
 		} else {
 			updateStatus(RunStatusAborted, "aborted")
+		}
+		if active.ring != nil {
+			active.ring.Close(TerminalReasonForStatus(RunStatusAborted), map[string]any{"status": RunStatusAborted, "error": "aborted"})
 		}
 		s.publishRunFinished(context.Background(), extsdk.AgentRunFinishedPayload{
 			OrgID: req.OrgID, SpaceID: req.SpaceID, SpaceSlug: req.Conversation.SpaceSlug,
@@ -1163,6 +1233,9 @@ func (s *Service) executeRun(runCtx context.Context, active *activeHeadlessRun, 
 		active.output = streamedText.String()
 		active.status = RunStatusFailed
 		active.mu.Unlock()
+		if active.ctrl != nil {
+			active.ctrl.SetPhase(RunStatusFailed)
+		}
 		fCtx, fCancel := context.WithTimeout(context.Background(), dbTimeout)
 		_, fErr := s.store.UpdateRunSync(fCtx, UpdateRunSyncInput{
 			RunID:        active.runID,
@@ -1175,7 +1248,16 @@ func (s *Service) executeRun(runCtx context.Context, active *activeHeadlessRun, 
 			active.mu.Lock()
 			active.status = RunStatusAborted
 			active.mu.Unlock()
+			if active.ctrl != nil {
+				active.ctrl.SetPhase(RunStatusAborted)
+			}
+			if active.ring != nil {
+				active.ring.Close(TerminalReasonForStatus(RunStatusAborted), map[string]any{"status": RunStatusAborted})
+			}
 			return
+		}
+		if active.ring != nil {
+			active.ring.Close(TerminalReasonForStatus(RunStatusFailed), map[string]any{"status": RunStatusFailed, "error": errMsg})
 		}
 		s.publishRunFinished(context.Background(), extsdk.AgentRunFinishedPayload{
 			OrgID: req.OrgID, SpaceID: req.SpaceID, SpaceSlug: req.Conversation.SpaceSlug,
@@ -1194,6 +1276,9 @@ func (s *Service) executeRun(runCtx context.Context, active *activeHeadlessRun, 
 	active.output = finalContent
 	active.status = RunStatusCompleted
 	active.mu.Unlock()
+	if active.ctrl != nil {
+		active.ctrl.SetPhase(RunStatusCompleted)
+	}
 
 	metaPatch := map[string]any{
 		"output_md": finalContent,
@@ -1228,7 +1313,16 @@ func (s *Service) executeRun(runCtx context.Context, active *activeHeadlessRun, 
 		active.mu.Lock()
 		active.status = RunStatusAborted
 		active.mu.Unlock()
+		if active.ctrl != nil {
+			active.ctrl.SetPhase(RunStatusAborted)
+		}
+		if active.ring != nil {
+			active.ring.Close(TerminalReasonForStatus(RunStatusAborted), map[string]any{"status": RunStatusAborted})
+		}
 		return
+	}
+	if active.ring != nil {
+		active.ring.Close(TerminalReasonForStatus(RunStatusCompleted), map[string]any{"status": RunStatusCompleted})
 	}
 
 	s.publishRunFinished(context.Background(), extsdk.AgentRunFinishedPayload{
@@ -1325,68 +1419,4 @@ func (s *Service) publishRunFinished(ctx context.Context, payload extsdk.AgentRu
 	})
 }
 
-// ExtractOutputMD extracts persisted assistant markdown output from an AgentRun's RunnerMeta JSON.
-func ExtractOutputMD(runnerMeta json.RawMessage) string {
-	return extractMetaString(runnerMeta, "output_md")
-}
 
-// ExtractLeaseEpoch reads the active lease_epoch from runner_meta (defaulting to 1).
-func ExtractLeaseEpoch(runnerMeta json.RawMessage) int64 {
-	if len(runnerMeta) == 0 {
-		return 1
-	}
-	var meta map[string]any
-	if err := json.Unmarshal(runnerMeta, &meta); err != nil || meta == nil {
-		return 1
-	}
-	switch v := meta["lease_epoch"].(type) {
-	case float64:
-		if int64(v) > 0 {
-			return int64(v)
-		}
-	case int64:
-		if v > 0 {
-			return v
-		}
-	case json.Number:
-		if n, err := v.Int64(); err == nil && n > 0 {
-			return n
-		}
-	}
-	return 1
-}
-
-func extractMetaString(raw json.RawMessage, key string) string {
-	if len(raw) == 0 {
-		return ""
-	}
-	var meta map[string]any
-	if err := json.Unmarshal(raw, &meta); err != nil || meta == nil {
-		return ""
-	}
-	v, _ := meta[key].(string)
-	return v
-}
-
-func mergeRunMeta(existing, incoming json.RawMessage, leaseEpoch int64, phase string, extra map[string]any) (json.RawMessage, error) {
-	merged := make(map[string]any)
-	if len(existing) > 0 {
-		_ = json.Unmarshal(existing, &merged)
-	}
-	if len(incoming) > 0 && strings.TrimSpace(string(incoming)) != "null" {
-		var patch map[string]any
-		if err := json.Unmarshal(incoming, &patch); err != nil {
-			return nil, fmt.Errorf("%w: runner_meta must be a JSON object", ErrInvalid)
-		}
-		for k, v := range patch {
-			merged[k] = v
-		}
-	}
-	for k, v := range extra {
-		merged[k] = v
-	}
-	merged["lease_epoch"] = leaseEpoch
-	merged["last_sync_phase"] = phase
-	merged["last_sync_at"] = time.Now().UTC().Format(time.RFC3339Nano)
-	return FormatJSON(merged), nil
-}

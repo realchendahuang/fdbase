@@ -5275,6 +5275,58 @@
         ],
         "type": "object"
       },
+      "ClarifyAgentRunInputBody": {
+        "additionalProperties": false,
+        "properties": {
+          "$schema": {
+            "description": "A URL to the JSON Schema for this object.",
+            "examples": [
+              "https://example.com/schemas/ClarifyAgentRunInputBody.json"
+            ],
+            "format": "uri",
+            "readOnly": true,
+            "type": "string"
+          },
+          "answers": {
+            "additionalProperties": {},
+            "description": "Structured answers keyed by ClarifyQuestionItem ID",
+            "type": "object"
+          }
+        },
+        "required": [
+          "answers"
+        ],
+        "type": "object"
+      },
+      "ClarifyAnswerResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "$schema": {
+            "description": "A URL to the JSON Schema for this object.",
+            "examples": [
+              "https://example.com/schemas/ClarifyAnswerResponse.json"
+            ],
+            "format": "uri",
+            "readOnly": true,
+            "type": "string"
+          },
+          "accepted": {
+            "type": "boolean"
+          },
+          "question_id": {
+            "type": "string"
+          },
+          "run_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "accepted",
+          "run_id",
+          "question_id"
+        ],
+        "type": "object"
+      },
       "ClusterStatusOutputBody": {
         "additionalProperties": false,
         "properties": {
@@ -28234,6 +28286,92 @@
         ],
         "type": "object"
       },
+      "SteerAgentRunInputBody": {
+        "additionalProperties": false,
+        "properties": {
+          "$schema": {
+            "description": "A URL to the JSON Schema for this object.",
+            "examples": [
+              "https://example.com/schemas/SteerAgentRunInputBody.json"
+            ],
+            "format": "uri",
+            "readOnly": true,
+            "type": "string"
+          },
+          "client_send_key": {
+            "description": "Client-generated idempotency key",
+            "minLength": 1,
+            "type": "string"
+          },
+          "content": {
+            "description": "Steering instruction content (required for interrupt and append modes)",
+            "type": "string"
+          },
+          "mode": {
+            "description": "Server-authoritative steer mode (default interrupt)",
+            "enum": [
+              "interrupt",
+              "append",
+              "promote_subagent"
+            ],
+            "type": "string"
+          },
+          "promote_subagent_id": {
+            "description": "Subagent ID to promote when mode is promote_subagent",
+            "type": "string"
+          }
+        },
+        "required": [
+          "client_send_key"
+        ],
+        "type": "object"
+      },
+      "SteerRunResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "$schema": {
+            "description": "A URL to the JSON Schema for this object.",
+            "examples": [
+              "https://example.com/schemas/SteerRunResponse.json"
+            ],
+            "format": "uri",
+            "readOnly": true,
+            "type": "string"
+          },
+          "accepted": {
+            "type": "boolean"
+          },
+          "cancelled_approval_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "deduplicated": {
+            "type": "boolean"
+          },
+          "phase": {
+            "type": "string"
+          },
+          "queue_depth": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "run_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "accepted",
+          "run_id",
+          "phase",
+          "queue_depth"
+        ],
+        "type": "object"
+      },
       "StorageSpec": {
         "additionalProperties": false,
         "properties": {
@@ -34673,6 +34811,116 @@
           }
         },
         "summary": "Cancel an active agent execution run",
+        "tags": [
+          "Agent"
+        ]
+      }
+    },
+    "/api/v1/agent/runs/{run_id}/clarify/{question_id}": {
+      "post": {
+        "operationId": "answer-agent-run-clarify",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "question_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ClarifyAgentRunInputBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClarifyAnswerResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "Submit the run initiator's structured answer to a pending clarify question",
+        "tags": [
+          "Agent"
+        ]
+      }
+    },
+    "/api/v1/agent/runs/{run_id}/steer": {
+      "post": {
+        "operationId": "steer-agent-run",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SteerAgentRunInputBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SteerRunResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "Send a server-authoritative mid-flight steer instruction to an active agent run",
         "tags": [
           "Agent"
         ]

@@ -8,6 +8,7 @@ import (
 	"github.com/fdbase/fdbase/server/internal/core/approvals"
 	"github.com/fdbase/fdbase/server/internal/ext/contracts"
 	"github.com/fdbase/fdbase/server/internal/platform/drivers"
+	"github.com/fdbase/fdbase/server/internal/runtime/agent"
 )
 
 // BuildTierAHITLApprover creates a HITLApprovalFunc that persists a pending `approval_requests`
@@ -15,16 +16,35 @@ import (
 // `approvals.EventApprovalDecided` (plus a 1s DB poll fallback), and enforces default-deny on
 // timeout or context cancellation.
 func BuildTierAHITLApprover(approvalSvc *approvals.Service, eventBus drivers.EventBus) contracts.HITLApprovalFunc {
+	return BuildTierAHITLApproverWithPreview(approvalSvc, eventBus, nil)
+}
+
+// BuildTierAHITLApproverWithPreview extends BuildTierAHITLApprover by optionally running a read-only
+// What-If impact preview (zero DB writes) and embedding `impact_preview` in `context_summary`,
+// while registering the pending approval ID with any context-bound ActiveRunController for Phase C Steer.
+func BuildTierAHITLApproverWithPreview(
+	approvalSvc *approvals.Service,
+	eventBus drivers.EventBus,
+	previewer contracts.ApprovalImpactPreviewer,
+) contracts.HITLApprovalFunc {
 	if approvalSvc == nil {
 		return nil
 	}
 	return func(ctx context.Context, req contracts.HITLPermissionRequest) (contracts.HITLPermissionDecision, error) {
-		summaryRaw, _ := json.Marshal(map[string]any{
+		summaryMap := map[string]any{
 			"action":    "tier_a_permission",
 			"tool_name": req.ToolName,
 			"summary":   req.Summary,
 			"run_id":    req.RunID,
-		})
+		}
+		if previewer != nil {
+			if previewReq, ok := extractOntologyActionPreviewReq(req); ok {
+				if preview, _ := previewer.PreviewActionImpact(ctx, previewReq); preview != nil {
+					summaryMap["impact_preview"] = preview
+				}
+			}
+		}
+		summaryRaw, _ := json.Marshal(summaryMap)
 		payload := req.Payload
 		if len(payload) == 0 {
 			payload = json.RawMessage(`{}`)
@@ -41,6 +61,10 @@ func BuildTierAHITLApprover(approvalSvc *approvals.Service, eventBus drivers.Eve
 		})
 		if err != nil {
 			return contracts.HITLPermissionDecision{Approved: false, Note: err.Error()}, err
+		}
+		if ctrl := agent.ActiveRunControllerFromContext(ctx); ctrl != nil {
+			ctrl.RegisterPendingApproval(created.ID)
+			defer ctrl.UnregisterPendingApproval(created.ID)
 		}
 
 		decCh := make(chan contracts.HITLPermissionDecision, 1)
