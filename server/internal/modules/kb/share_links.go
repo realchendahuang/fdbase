@@ -1194,8 +1194,19 @@ func (s *VFSService) ReadShareFile(ctx context.Context, link *ShareResolvedLink,
 		rawBytes  []byte
 		versionNo int
 	)
-	if link.TargetType == ShareTargetFolder || link.PublishedOnly {
+	if link.TargetType == ShareTargetFolder {
 		if lifecycle != LifecyclePublished || !pubVerNo.Valid || pubVerNo.Int32 <= 0 {
+			return nil, ErrShareTargetNotFound
+		}
+		versionNo = int(pubVerNo.Int32)
+		rawBytes, err = s.ReadVersionBytes(ctx, space, fileID, spaceRelPath, versionNo)
+		if err != nil {
+			return nil, ErrShareTargetNotFound
+		}
+	} else if link.PublishedOnly {
+		// Dual-track KB governance preserves published_version_no while a v2 draft is edited;
+		// pin strictly to the immutable published snapshot unless deprecated/archived.
+		if !pubVerNo.Valid || pubVerNo.Int32 <= 0 || lifecycle == LifecycleDeprecated || lifecycle == LifecycleArchived {
 			return nil, ErrShareTargetNotFound
 		}
 		versionNo = int(pubVerNo.Int32)
