@@ -109,6 +109,16 @@ func (r *RunEventRing) Stats() (frameCount, totalBytes int, latestSeq int64, clo
 // Publish encodes an SSE frame once, appends it to the bounded ring, and fans out the
 // immutable `[]byte` slice zero-copy to all active subscribers. Returns the assigned sequence.
 func (r *RunEventRing) Publish(eventType, reason string, payload json.RawMessage) int64 {
+	return r.publishWithOptions(eventType, reason, payload, false)
+}
+
+// PublishHidden publishes an SSE frame marked `"hidden": true` (for silent self-healing
+// deferred tool activations that the UI collapses without flashing error chrome).
+func (r *RunEventRing) PublishHidden(eventType, reason string, payload json.RawMessage) int64 {
+	return r.publishWithOptions(eventType, reason, payload, true)
+}
+
+func (r *RunEventRing) publishWithOptions(eventType, reason string, payload json.RawMessage, hidden bool) int64 {
 	if r == nil {
 		return 0
 	}
@@ -127,7 +137,7 @@ func (r *RunEventRing) Publish(eventType, reason string, payload json.RawMessage
 	}
 	r.latestSeq++
 	seq := r.latestSeq
-	wire := encodeSSEFrame(seq, r.runID, evType, cleanReason, time.Now().UTC(), boundedPayload, truncated)
+	wire := encodeSSEFrame(seq, r.runID, evType, cleanReason, time.Now().UTC(), boundedPayload, truncated, hidden)
 	r.appendFrameLocked(ringFrame{seq: seq, wire: wire})
 	r.fanoutLocked(wire)
 	r.mu.Unlock()
@@ -144,30 +154,30 @@ func (r *RunEventRing) PublishRunEvent(ev RunEvent) int64 {
 		if ev.Delta == "" {
 			return 0
 		}
-		return r.Publish(contracts.StreamEventThinkingDelta, "", encodeDeltaPayload(ev.Delta))
+		return r.publishWithOptions(contracts.StreamEventThinkingDelta, "", encodeDeltaPayload(ev.Delta), ev.Hidden)
 	case RunEventTextDelta:
 		if ev.Delta == "" {
 			return 0
 		}
-		return r.Publish(contracts.StreamEventTextDelta, "", encodeDeltaPayload(ev.Delta))
+		return r.publishWithOptions(contracts.StreamEventTextDelta, "", encodeDeltaPayload(ev.Delta), ev.Hidden)
 	case RunEventToolStart:
-		return r.Publish(contracts.StreamEventToolStart, "", encodeToolEventPayload(ev))
+		return r.publishWithOptions(contracts.StreamEventToolStart, "", encodeToolEventPayload(ev), ev.Hidden)
 	case RunEventToolUpdate:
-		return r.Publish(contracts.StreamEventToolUpdate, "", encodeToolEventPayload(ev))
+		return r.publishWithOptions(contracts.StreamEventToolUpdate, "", encodeToolEventPayload(ev), ev.Hidden)
 	case RunEventToolEnd:
-		return r.Publish(contracts.StreamEventToolEnd, "", encodeToolEventPayload(ev))
+		return r.publishWithOptions(contracts.StreamEventToolEnd, "", encodeToolEventPayload(ev), ev.Hidden)
 	case RunEventStatus:
 		if strings.EqualFold(strings.TrimSpace(ev.Delta), contracts.EventContextCompacted) {
-			return r.Publish(contracts.StreamEventContextCompacted, "", ev.Payload)
+			return r.publishWithOptions(contracts.StreamEventContextCompacted, "", ev.Payload, ev.Hidden)
 		}
-		return r.Publish(contracts.StreamEventStatus, "", encodeStatusEventPayload(ev))
+		return r.publishWithOptions(contracts.StreamEventStatus, "", encodeStatusEventPayload(ev), ev.Hidden)
 	case RunEventGuardTripped, RunEventSteerFolded:
-		return r.Publish(string(ev.Type), "", ev.Payload)
+		return r.publishWithOptions(string(ev.Type), "", ev.Payload, ev.Hidden)
 	default:
 		if string(ev.Type) == contracts.EventContextCompacted {
-			return r.Publish(contracts.StreamEventContextCompacted, "", ev.Payload)
+			return r.publishWithOptions(contracts.StreamEventContextCompacted, "", ev.Payload, ev.Hidden)
 		}
-		return r.Publish(contracts.StreamEventStatus, "", encodeStatusEventPayload(ev))
+		return r.publishWithOptions(contracts.StreamEventStatus, "", encodeStatusEventPayload(ev), ev.Hidden)
 	}
 }
 
@@ -194,7 +204,7 @@ func (r *RunEventRing) Close(reason string, detail map[string]any) int64 {
 	}
 	r.latestSeq++
 	seq := r.latestSeq
-	wire := encodeSSEFrame(seq, r.runID, contracts.StreamEventRunTerminal, cleanReason, time.Now().UTC(), payload, false)
+	wire := encodeSSEFrame(seq, r.runID, contracts.StreamEventRunTerminal, cleanReason, time.Now().UTC(), payload, false, false)
 	r.appendFrameLocked(ringFrame{seq: seq, wire: wire})
 	r.fanoutLocked(wire)
 	r.closed = true
@@ -224,14 +234,14 @@ func (r *RunEventRing) Subscribe(lastEventID int64) (catchup [][]byte, ch <-chan
 				"latest_seq":           r.latestSeq,
 				"dropped_frames":       r.frames[0].seq - 1 - lastEventID,
 			})
-			catchup = append(catchup, encodeSSEFrame(0, r.runID, contracts.StreamEventBufferGap, "", time.Now().UTC(), gapPayload, false))
+			catchup = append(catchup, encodeSSEFrame(0, r.runID, contracts.StreamEventBufferGap, "", time.Now().UTC(), gapPayload, false, false))
 		} else if len(r.frames) == 0 && lastEventID < r.latestSeq {
 			gapPayload, _ := json.Marshal(map[string]any{
 				"requested_after_seq": lastEventID,
 				"latest_seq":          r.latestSeq,
 				"dropped_frames":      r.latestSeq - lastEventID,
 			})
-			catchup = append(catchup, encodeSSEFrame(0, r.runID, contracts.StreamEventBufferGap, "", time.Now().UTC(), gapPayload, false))
+			catchup = append(catchup, encodeSSEFrame(0, r.runID, contracts.StreamEventBufferGap, "", time.Now().UTC(), gapPayload, false, false))
 		}
 	}
 
@@ -289,7 +299,7 @@ func (r *RunEventRing) fanoutLocked(wire []byte) {
 				"latest_seq": r.latestSeq,
 				"reason":     "slow_subscriber",
 			})
-			gapWire := encodeSSEFrame(0, r.runID, contracts.StreamEventBufferGap, "", time.Now().UTC(), gapPayload, false)
+			gapWire := encodeSSEFrame(0, r.runID, contracts.StreamEventBufferGap, "", time.Now().UTC(), gapPayload, false, false)
 			select {
 			case sub.ch <- gapWire:
 				sub.lagged = false
@@ -322,7 +332,7 @@ func BuildTerminalSnapshotFrames(run AgentRun) [][]byte {
 			"snapshot": true,
 		})
 		bounded, truncated := truncateSSEPayload(payload, DefaultMaxFramePayloadBytes)
-		frames = append(frames, encodeSSEFrame(seq, run.ID, contracts.StreamEventTextDelta, "", now, bounded, truncated))
+		frames = append(frames, encodeSSEFrame(seq, run.ID, contracts.StreamEventTextDelta, "", now, bounded, truncated, false))
 	}
 
 	seq++
@@ -335,7 +345,7 @@ func BuildTerminalSnapshotFrames(run AgentRun) [][]byte {
 		detail["error"] = strings.TrimSpace(run.Error)
 	}
 	termPayload, _ := json.Marshal(detail)
-	frames = append(frames, encodeSSEFrame(seq, run.ID, contracts.StreamEventRunTerminal, reason, now, termPayload, false))
+	frames = append(frames, encodeSSEFrame(seq, run.ID, contracts.StreamEventRunTerminal, reason, now, termPayload, false, false))
 	return frames
 }
 
@@ -374,8 +384,8 @@ func truncateSSEPayload(payload json.RawMessage, maxBytes int) (json.RawMessage,
 }
 
 // encodeSSEFrame builds the complete wire SSE frame in a single allocation with zero reflection.
-func encodeSSEFrame(seq int64, runID, eventType, reason string, ts time.Time, payload json.RawMessage, truncated bool) []byte {
-	est := 128 + len(runID) + len(eventType)*2 + len(reason) + len(payload)
+func encodeSSEFrame(seq int64, runID, eventType, reason string, ts time.Time, payload json.RawMessage, truncated, hidden bool) []byte {
+	est := 144 + len(runID) + len(eventType)*2 + len(reason) + len(payload)
 	buf := make([]byte, 0, est)
 	if seq > 0 {
 		buf = append(buf, "id: "...)
@@ -399,6 +409,9 @@ func encodeSSEFrame(seq int64, runID, eventType, reason string, ts time.Time, pa
 	buf = append(buf, '"')
 	if truncated {
 		buf = append(buf, ",\"truncated\":true"...)
+	}
+	if hidden {
+		buf = append(buf, ",\"hidden\":true"...)
 	}
 	if len(payload) > 0 {
 		buf = append(buf, ",\"payload\":"...)

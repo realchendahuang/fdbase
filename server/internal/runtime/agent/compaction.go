@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/fdbase/fdbase/server/internal/core/gateway"
 	"github.com/fdbase/fdbase/server/internal/platform/textutil"
 )
 
@@ -18,7 +19,7 @@ const (
 	// DefaultKeepRecentMessages is the minimum tail window preserved verbatim during compaction.
 	DefaultKeepRecentMessages = 6
 	// MaxCompactedSummaryRunes caps the rolling summary_text persisted to PostgreSQL.
-	MaxCompactedSummaryRunes = 3200
+	MaxCompactedSummaryRunes = 8000
 )
 
 // CompactionOutcome describes the result of evaluating and optionally compacting
@@ -78,10 +79,9 @@ func ShouldAutoCompact(convPolicy json.RawMessage, agentPolicy *AgentPolicy) boo
 	return true
 }
 
-// CompactHistoryMessages trims older conversation history into a deterministic rolling summary
-// whenever the history exceeds historyBudgetTokens (or when force is true and there are older
-// messages beyond keepRecent). Truth sources (Persona, Skills, MEMORY.md, Project Context Pack)
-// are ALWAYS re-injected separately from their authoritative stores to prevent instruction drift.
+// CompactHistoryMessages delegates historical conversation compaction to the 4-section anchored
+// compaction & deterministic Gap Audit pipeline in compaction_anchored.go (replacing the legacy
+// 180-character lossy line truncation). Respects `FDBASE_AGENT_ANCHORED_COMPACTION=0` rollback.
 func CompactHistoryMessages(
 	history []Message,
 	existingSummary string,
@@ -151,8 +151,6 @@ func CompactHistoryMessages(
 		}
 	}
 
-	// Walk backwards from tail to fit as many recent turns as fit within 70% of history budget,
-	// always keeping at least min(keepCount, len(filtered)) turns when not forced.
 	tailBudget := (historyBudgetTokens * 7) / 10
 	if tailBudget < 400 {
 		tailBudget = 400
@@ -185,8 +183,24 @@ func CompactHistoryMessages(
 
 	older := filtered[:splitIdx]
 	kept := filtered[splitIdx:]
-	mergedSummary := BuildCompactSummary(summary, older)
 
+	// Rollback switch: FDBASE_AGENT_ANCHORED_COMPACTION=0 performs read-only tail truncation only.
+	if IsAnchoredCompactionDisabled() {
+		afterTokens := EstimateTokens(summary)
+		for _, m := range kept {
+			afterTokens += EstimateTokens(m.ContentMD) + 6
+		}
+		return CompactionOutcome{
+			Compacted:             true,
+			CompactedMessages:     len(older),
+			KeptMessages:          kept,
+			SummaryText:           summary,
+			EstimatedTokensBefore: beforeWithSummary,
+			EstimatedTokensAfter:  afterTokens,
+		}
+	}
+
+	mergedSummary := BuildCompactSummary(summary, older)
 	afterTokens := EstimateTokens(mergedSummary)
 	for _, m := range kept {
 		afterTokens += EstimateTokens(m.ContentMD) + 6
@@ -202,27 +216,27 @@ func CompactHistoryMessages(
 	}
 }
 
-// BuildCompactSummary deterministically folds older conversation messages onto an existing
-// summary while preserving key questions, conclusions, and fdb:// citations within a strict
-// rune ceiling.
+// BuildCompactSummary delegates to the 4-section anchored summary builder + deterministic
+// Gap Audit backstop in compaction_anchored.go & compaction_gaps.go.
 func BuildCompactSummary(existingSummary string, older []Message) string {
-	var lines []string
-	if prev := strings.TrimSpace(existingSummary); prev != "" {
-		lines = append(lines, truncateRunes(prev, 1200))
-	}
+	chatMsgs := make([]gateway.ChatMessage, 0, len(older))
 	for _, m := range older {
-		body := strings.TrimSpace(singleLine(m.ContentMD))
+		body := strings.TrimSpace(m.ContentMD)
 		if body == "" {
 			continue
 		}
-		role := "用户"
+		role := "user"
 		if m.SenderType == SenderAgent {
-			role = "助手"
+			role = "assistant"
 		}
-		lines = append(lines, fmt.Sprintf("- [%s #%d] %s", role, m.Seq, truncateRunes(body, 180)))
+		chatMsgs = append(chatMsgs, gateway.ChatMessage{
+			Role:    role,
+			Content: body,
+		})
 	}
-	joined := strings.TrimSpace(strings.Join(lines, "\n"))
-	return truncateRunes(joined, MaxCompactedSummaryRunes)
+	draft := BuildDeterministicAnchoredSummary(existingSummary, chatMsgs)
+	audited, _ := AuditAndBackfillGaps(draft, chatMsgs)
+	return audited
 }
 
 // BuildCompactPersonaSkillsHeader formats a concise Persona + Skills preamble suitable for

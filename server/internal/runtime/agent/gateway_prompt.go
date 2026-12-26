@@ -1,6 +1,8 @@
 package agent
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -8,19 +10,37 @@ import (
 	"github.com/fdbase/fdbase/server/internal/core/gateway"
 )
 
-func (r *GatewayRunner) buildInitialMessages(req RunRequest, pctx PromptContext) []gateway.ChatMessage {
-	msgs, _, _ := r.buildInitialMessagesWithBudget(req, pctx, nil)
-	return msgs
+// CacheBreakpointPlan identifies the 3 prompt-cache breakpoints across Layers A, B, and C:
+//   - Breakpoint #1: Layer A end (StaticSystemPrompt at messages[0])
+//   - Breakpoint #2: Layer B end (last tool definition in Tools, when Tools is non-empty)
+//   - Breakpoint #3: Layer C end (end of immutable replayed conversation prefix before Dynamic Tail)
+type CacheBreakpointPlan struct {
+	SystemIndex    int   `json:"system_index"`
+	ToolEndIndex   int   `json:"tool_end_index"`
+	PrefixMsgIndex int   `json:"prefix_msg_index"`
+	MessageIndices []int `json:"message_indices"`
 }
 
-func (r *GatewayRunner) buildInitialMessagesWithBudget(
-	req RunRequest,
-	pctx PromptContext,
-	toolDefs []ToolDef,
-) ([]gateway.ChatMessage, ContextManifest, string) {
-	budgetTokens := ResolveContextBudgetTokens(req.Conversation.Policy, req.AgentPolicy)
-	approvalMode := resolveApprovalMode(req.AgentPolicy)
+// PromptBuildResult bundles the 4-layer prompt messages, cache breakpoint plan, active tool set,
+// immutable per-turn TurnContextEnvelope, manifest, and compaction output.
+type PromptBuildResult struct {
+	StaticSystemPrompt string
+	SystemPromptHash   string // full 64-char SHA-256 hex
+	SystemPromptHash16 string // first 16 hex chars
+	Messages           []gateway.ChatMessage
+	ToolSet            *ActiveToolSet
+	TurnEnvelope       TurnContextEnvelope
+	CachePlan          CacheBreakpointPlan
+	Manifest           ContextManifest
+	CompactedSummary   string
+	CompactionEpoch    uint32
+}
 
+// BuildStaticSystemPrompt constructs Layer A (100% static system prompt):
+// ONLY kernel safety rules, static AgentProfile PersonaMD, and fixed output/mode rules.
+// STRICTLY FORBIDDEN here: time.Now(), WorkspaceSummary, SpaceMemoryMD, ConvMemoryMD,
+// ProjectContextMD, Skills catalog/bodies, DeferredCatalog, or Compacted SummaryText.
+func BuildStaticSystemPrompt(req RunRequest, pctx PromptContext) (prompt string, fullHash string, hash16 string) {
 	var sys strings.Builder
 	persona := strings.TrimSpace(pctx.PersonaMD)
 	if persona == "" && req.AgentPolicy != nil {
@@ -53,78 +73,76 @@ func (r *GatewayRunner) buildInitialMessagesWithBudget(
 		sys.WriteString("4. 当前运行模式为 `deep_plan`（深度只读方案）：请充分检索上下文后给出包含风险、依赖与验收标准的深度方案，严禁执行写入操作。\n")
 	}
 
-	if strings.TrimSpace(pctx.WorkspaceSummary) != "" {
-		sys.WriteString("\n## 工作区概览\n")
-		sys.WriteString(strings.TrimSpace(pctx.WorkspaceSummary))
-		sys.WriteString("\n")
+	prompt = sys.String()
+	sum := sha256.Sum256([]byte(prompt))
+	fullHash = hex.EncodeToString(sum[:])
+	hash16 = fullHash[:16]
+	return prompt, fullHash, hash16
+}
+
+// ComputeCacheBreakpoints computes the 3 prompt-cache breakpoints for a message sequence:
+//   - Breakpoint #1: messages[0] (Layer A static system prompt)
+//   - Breakpoint #2: last tool definition in Layer B (`len(tools)-1`, or -1 if no tools)
+//   - Breakpoint #3: end of Layer C immutable prefix (second-to-last turn before Dynamic Tail)
+func ComputeCacheBreakpoints(msgs []gateway.ChatMessage, toolCount int) CacheBreakpointPlan {
+	plan := CacheBreakpointPlan{
+		SystemIndex:    -1,
+		ToolEndIndex:   -1,
+		PrefixMsgIndex: -1,
 	}
-
-	// Progressive Skills Disclosure:
-	// 1. Lightweight catalog of all enabled skills (name + one-line description)
-	// 2. Full SKILL.md body ONLY for activated skills (slash command, trigger match, or profile binding)
-	//    (For legacy callers that populate PromptMD without setting Activated, keep backward compatibility.)
-	var activatedSlugs []string
-	if len(pctx.Skills) > 0 {
-		hasExplicitActivation := false
-		for _, sk := range pctx.Skills {
-			if sk.Activated {
-				hasExplicitActivation = true
-				break
-			}
-		}
-
-		sys.WriteString("\n## 可用工作区技能目录（Skills Catalog — 输入 `/slug` 可显式激活）\n")
-		for _, sk := range pctx.Skills {
-			desc := strings.TrimSpace(sk.Description)
-			if desc != "" {
-				fmt.Fprintf(&sys, "- `/%s` (**%s**): %s\n", sk.Slug, defaultIfEmpty(sk.Name, sk.Slug), truncateRunes(desc, 140))
-			} else {
-				fmt.Fprintf(&sys, "- `/%s` (**%s**)\n", sk.Slug, defaultIfEmpty(sk.Name, sk.Slug))
-			}
-		}
-
-		var expanded strings.Builder
-		for _, sk := range pctx.Skills {
-			isActive := sk.Activated || (!hasExplicitActivation && strings.TrimSpace(sk.PromptMD) != "")
-			if !isActive || strings.TrimSpace(sk.PromptMD) == "" {
-				continue
-			}
-			activatedSlugs = append(activatedSlugs, sk.Slug)
-			fmt.Fprintf(&expanded, "### Skill: %s (`/%s`)\n%s\n\n", defaultIfEmpty(sk.Name, sk.Slug), sk.Slug, truncateRunes(strings.TrimSpace(sk.PromptMD), 2800))
-		}
-		if expanded.Len() > 0 {
-			sys.WriteString("\n## 已激活技能详细指令（Active Skills）\n")
-			sys.WriteString(expanded.String())
+	if len(msgs) > 0 && msgs[0].Role == "system" {
+		plan.SystemIndex = 0
+		plan.MessageIndices = append(plan.MessageIndices, 0)
+	}
+	if toolCount > 0 {
+		plan.ToolEndIndex = toolCount - 1
+	}
+	// Layer C ends at the message immediately preceding the Dynamic Tail (len(msgs)-2),
+	// provided there is at least one replayed historical message after system.
+	if len(msgs) >= 3 {
+		prefixEnd := len(msgs) - 2
+		if prefixEnd > 0 {
+			plan.PrefixMsgIndex = prefixEnd
+			plan.MessageIndices = append(plan.MessageIndices, prefixEnd)
 		}
 	}
+	return plan
+}
 
-	// Authoritative Memory Injection (Space MEMORY.md + Conversation memory_md) — re-injected on every turn
-	// including after compaction so core constraints never drift.
-	memoryInjected := false
-	if sm := strings.TrimSpace(pctx.SpaceMemoryMD); sm != "" {
-		memoryInjected = true
-		sys.WriteString("\n## 空间持久记忆（Space MEMORY.md）\n")
-		sys.WriteString(truncateRunes(sm, 3000))
-		sys.WriteString("\n")
-	}
-	convMem := strings.TrimSpace(pctx.ConvMemoryMD)
-	if convMem == "" {
-		convMem = strings.TrimSpace(req.Conversation.MemoryMD)
-	}
-	if convMem != "" {
-		memoryInjected = true
-		sys.WriteString("\n## 会话持久记忆（Conversation Memory）\n")
-		sys.WriteString(truncateRunes(convMem, 2500))
-		sys.WriteString("\n")
-	}
+// ComputeLayerHashes returns deterministic SHA-256 hex digests for Layer A (static system prompt)
+// and Layer B (monotonic active tool definitions) for cache stability verification & metrics.
+func ComputeLayerHashes(staticSystemPrompt string, tools []gateway.ChatToolDef) (layerAHash, layerBHash string) {
+	sumA := sha256.Sum256([]byte(staticSystemPrompt))
+	layerAHash = hex.EncodeToString(sumA[:])
 
-	projectPackInjected := false
-	if strings.TrimSpace(pctx.ProjectContextMD) != "" {
-		projectPackInjected = true
-		sys.WriteString("\n## 关联项目上下文（Project Context Pack）\n")
-		sys.WriteString(truncateRunes(strings.TrimSpace(pctx.ProjectContextMD), 6000))
-		sys.WriteString("\n")
-	}
+	bBytes, _ := json.Marshal(tools)
+	sumB := sha256.Sum256(bBytes)
+	layerBHash = hex.EncodeToString(sumB[:])
+	return layerAHash, layerBHash
+}
+
+func (r *GatewayRunner) buildInitialMessages(req RunRequest, pctx PromptContext) []gateway.ChatMessage {
+	msgs, _, _ := r.buildInitialMessagesWithBudget(req, pctx, nil)
+	return msgs
+}
+
+func (r *GatewayRunner) buildInitialMessagesWithBudget(
+	req RunRequest,
+	pctx PromptContext,
+	toolDefs []ToolDef,
+) ([]gateway.ChatMessage, ContextManifest, string) {
+	built := r.buildFourLayerPrompt(req, pctx, toolDefs, ActiveToolSetOptions{})
+	return built.Messages, built.Manifest, built.CompactedSummary
+}
+
+func (r *GatewayRunner) buildFourLayerPrompt(
+	req RunRequest,
+	pctx PromptContext,
+	toolDefs []ToolDef,
+	toolOpts ActiveToolSetOptions,
+) PromptBuildResult {
+	budgetTokens := ResolveContextBudgetTokens(req.Conversation.Policy, req.AgentPolicy)
+	approvalMode := resolveApprovalMode(req.AgentPolicy)
 
 	// Exclude the triggering user message before running history budget & compaction.
 	priorHistory := make([]Message, 0, len(pctx.History))
@@ -138,12 +156,33 @@ func (r *GatewayRunner) buildInitialMessagesWithBudget(
 		priorHistory = append(priorHistory, m)
 	}
 
+	// Layer A: 100% static system prompt (zero dynamic memory, skills, workspace, or summary).
+	staticSystem, fullSysHash, sysHash16 := BuildStaticSystemPrompt(req, pctx)
+
+	// Layer B: thread-monotonic ActiveToolSet (CoreTools + restored loaded_tools, sorted by Name).
+	if len(toolOpts.History) == 0 {
+		toolOpts.History = priorHistory
+	}
+	if len(toolOpts.ActivatedSkills) == 0 {
+		toolOpts.ActivatedSkills = pctx.Skills
+	}
+	if toolOpts.AgentPolicy == nil {
+		toolOpts.AgentPolicy = req.AgentPolicy
+	}
+	toolSet := NewActiveToolSet(toolDefs, toolOpts)
+	activeGWTools := toolSet.GatewayToolDefs()
+
+	// Build immutable per-turn TurnContextEnvelope for the current turn (Turn 0 freezes
+	// workspace/memory/deferred catalog; subsequent turns emit only OnceBlocks deltas).
+	turnEnv, envStats := BuildTurnContextEnvelope(req, pctx, priorHistory, toolSet)
+	currentUserContent := ComposeUserMessageWithEnvelope(&turnEnv, req.UserMessage.ContentMD)
+
 	existingSummary := strings.TrimSpace(pctx.SummaryText)
 	if existingSummary == "" {
 		existingSummary = strings.TrimSpace(req.Conversation.SummaryText)
 	}
 
-	baseTokens := EstimateTokens(sys.String()) + EstimateTokens(req.UserMessage.ContentMD) + 1024
+	baseTokens := EstimateTokens(staticSystem) + EstimateTokens(currentUserContent) + 1024
 	historyBudget := budgetTokens - baseTokens
 	if historyBudget < 1024 {
 		historyBudget = 1024
@@ -170,58 +209,75 @@ func (r *GatewayRunner) buildInitialMessagesWithBudget(
 		}
 	}
 
+	// Assemble strict 4-layer message sequence:
+	//   Layer A: [system]
+	//   Layer C: optional [user(<context_summary>), assistant(Understood...)] + verbatim replayed history
+	//   Layer D: [user(current turn with TurnContextEnvelope)]
+	msgs := make([]gateway.ChatMessage, 0, len(outcome.KeptMessages)+4)
+	msgs = append(msgs, gateway.ChatMessage{
+		Role:    "system",
+		Content: staticSystem,
+	})
+
 	summaryInjected := false
 	if outcome.SummaryText != "" && (outcome.Compacted || len(priorHistory) > len(outcome.KeptMessages) || len(priorHistory) >= DefaultKeepRecentMessages) {
 		summaryInjected = true
-		sys.WriteString("\n## 历史对话摘要（Compacted Context）\n")
-		sys.WriteString(outcome.SummaryText)
-		sys.WriteString("\n")
-	}
-
-	systemStr := sys.String()
-	msgs := []gateway.ChatMessage{
-		{Role: "system", Content: systemStr},
+		msgs = append(msgs, buildCompactionSummaryMessagePair(outcome.SummaryText)...)
 	}
 
 	kept := outcome.KeptMessages
 	if len(kept) > r.cfg.MaxHistoryMessages {
 		kept = kept[len(kept)-r.cfg.MaxHistoryMessages:]
 	}
-	for _, m := range kept {
-		content := strings.TrimSpace(m.ContentMD)
-		if content == "" {
-			continue
-		}
+	for i, m := range kept {
 		switch m.SenderType {
 		case SenderUser, SenderContact:
-			msgs = append(msgs, gateway.ChatMessage{Role: "user", Content: content})
+			histEnv := ResolveHistoricalUserEnvelope(kept, i)
+			replayed := ComposeUserMessageWithEnvelope(histEnv, m.ContentMD)
+			if strings.TrimSpace(replayed) == "" {
+				continue
+			}
+			msgs = append(msgs, gateway.ChatMessage{
+				Role:    "user",
+				Content: replayed,
+			})
 		case SenderAgent:
-			msgs = append(msgs, gateway.ChatMessage{Role: "assistant", Content: content})
+			content := strings.TrimSpace(m.ContentMD)
+			if content == "" {
+				continue
+			}
+			msg := gateway.ChatMessage{
+				Role:    "assistant",
+				Content: content,
+			}
+			if reasoning := extractPersistedThinkingFromContentJSON(m.ContentJSON); reasoning != "" {
+				msg.ReasoningContent = reasoning
+			}
+			msgs = append(msgs, msg)
 		}
 	}
 
+	// Layer D: current user message with immutable TurnContextEnvelope.
 	msgs = append(msgs, gateway.ChatMessage{
 		Role:    "user",
-		Content: req.UserMessage.ContentMD,
+		Content: currentUserContent,
 	})
 
-	estTokens := EstimateTokens(systemStr) + EstimateTokens(req.UserMessage.ContentMD)
-	for _, m := range kept {
-		estTokens += EstimateTokens(m.ContentMD) + 6
-	}
+	cachePlan := ComputeCacheBreakpoints(msgs, len(activeGWTools))
 
+	estTokens := EstimateMessagesTokens(msgs)
 	mcpUsed := collectMCPServersFromTools(toolDefs, pctx.MCPServersUsed)
 	manifest := ContextManifest{
 		Engine:              defaultIfEmpty(strings.TrimSpace(req.Run.Engine), "gateway"),
 		ModelAlias:          defaultIfEmpty(strings.TrimSpace(req.ModelAlias), "default"),
 		ApprovalMode:        approvalMode,
 		SkillsCatalogCount:  len(pctx.Skills),
-		SkillsActivated:     activatedSlugs,
+		SkillsActivated:     envStats.SkillsActivated,
 		MCPServersUsed:      mcpUsed,
-		ToolsCount:          len(toolDefs),
-		MemoryInjected:      memoryInjected,
+		ToolsCount:          len(activeGWTools),
+		MemoryInjected:      envStats.MemoryInjected,
 		SummaryInjected:     summaryInjected,
-		ProjectPackInjected: projectPackInjected,
+		ProjectPackInjected: envStats.ProjectPackInjected,
 		Compacted:           outcome.Compacted,
 		CompactedMessages:   outcome.CompactedMessages,
 		EstimatedTokens:     estTokens,
@@ -236,10 +292,36 @@ func (r *GatewayRunner) buildInitialMessagesWithBudget(
 	}
 
 	compactedSummary := ""
+	var compactionEpoch uint32
 	if outcome.Compacted {
 		compactedSummary = outcome.SummaryText
+		compactionEpoch = 1
 	}
-	return msgs, manifest, compactedSummary
+	return PromptBuildResult{
+		StaticSystemPrompt: staticSystem,
+		SystemPromptHash:   fullSysHash,
+		SystemPromptHash16: sysHash16,
+		Messages:           msgs,
+		ToolSet:            toolSet,
+		TurnEnvelope:       turnEnv,
+		CachePlan:          cachePlan,
+		Manifest:           manifest,
+		CompactedSummary:   compactedSummary,
+		CompactionEpoch:    compactionEpoch,
+	}
+}
+
+func extractPersistedThinkingFromContentJSON(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var obj struct {
+		Thinking string `json:"thinking"`
+	}
+	if json.Unmarshal(raw, &obj) != nil {
+		return ""
+	}
+	return obj.Thinking
 }
 
 func resolveApprovalMode(policy *AgentPolicy) string {
@@ -418,13 +500,18 @@ func toGatewayToolDefs(defs []ToolDef) []gateway.ChatToolDef {
 	}
 	out := make([]gateway.ChatToolDef, 0, len(defs))
 	for _, d := range defs {
-		if strings.TrimSpace(d.Name) == "" {
+		name := strings.TrimSpace(d.Name)
+		if name == "" {
 			continue
 		}
+		var params json.RawMessage
+		if len(d.Parameters) > 0 {
+			params = json.RawMessage(canonicalJSONSchemaString(d.Parameters))
+		}
 		out = append(out, gateway.ChatToolDef{
-			Name:        d.Name,
+			Name:        name,
 			Description: d.Description,
-			Parameters:  d.Parameters,
+			Parameters:  params,
 		})
 	}
 	return out

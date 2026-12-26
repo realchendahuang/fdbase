@@ -116,19 +116,28 @@ func TestGatewayRunner_ProgressiveSkillsAndPersonaAndCompaction(t *testing.T) {
 	}
 	sysPrompt := client.calls[0].Messages[0].Content
 	if !strings.Contains(sysPrompt, "财务审计官") || !strings.Contains(sysPrompt, "你是严谨的财务审计专家") {
-		t.Fatalf("expected persona re-injected in system prompt: %s", sysPrompt)
+		t.Fatalf("expected persona in static Layer A system prompt: %s", sysPrompt)
 	}
-	if !strings.Contains(sysPrompt, "必须检查 HS 编码与毛利率") {
-		t.Fatalf("expected activated skill body in system prompt")
+	// ADR-0017 PR-06: dynamic memory, skills, and compacted summary MUST NOT pollute Layer A system prompt.
+	for _, forbidden := range []string{"必须检查 HS 编码与毛利率", "空间铁律：禁止跳过人工审批", "会话约定：全部金额保留两位小数"} {
+		if strings.Contains(sysPrompt, forbidden) {
+			t.Fatalf("dynamic context %q leaked into static Layer A system prompt!", forbidden)
+		}
 	}
-	if strings.Contains(sysPrompt, "未激活的正文不应出现在 system prompt") {
-		t.Fatalf("inactive skill full body leaked into system prompt!")
+	var nonSystemJoined strings.Builder
+	for _, m := range client.calls[0].Messages[1:] {
+		nonSystemJoined.WriteString(m.Content)
+		nonSystemJoined.WriteByte('\n')
 	}
-	if !strings.Contains(sysPrompt, "`/code-review`") {
-		t.Fatalf("expected inactive skill in lightweight catalog")
+	nonSys := nonSystemJoined.String()
+	if !strings.Contains(nonSys, "必须检查 HS 编码与毛利率") {
+		t.Fatalf("expected activated skill body in Layer C/D TurnContextEnvelope")
 	}
-	if !strings.Contains(sysPrompt, "空间铁律：禁止跳过人工审批") || !strings.Contains(sysPrompt, "会话约定：全部金额保留两位小数") {
-		t.Fatalf("expected Space/Conv memory re-injected after compaction")
+	if strings.Contains(nonSys, "未激活的正文不应出现在 system prompt") || strings.Contains(sysPrompt, "未激活的正文不应出现在 system prompt") {
+		t.Fatalf("inactive skill full body leaked into prompt!")
+	}
+	if !strings.Contains(nonSys, "空间铁律：禁止跳过人工审批") || !strings.Contains(nonSys, "会话约定：全部金额保留两位小数") {
+		t.Fatalf("expected Space/Conv memory injected via TurnContextEnvelope")
 	}
 	if !sawCompactedEvent {
 		t.Fatalf("expected context_compacted event to be emitted")
