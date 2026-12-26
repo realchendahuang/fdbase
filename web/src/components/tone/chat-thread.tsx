@@ -2,6 +2,13 @@
 
 /* @tone-ui-primitive */
 
+import { ToneActivityRail, type ActivityRailItem } from "@/components/tone/activity-rail";
+import { MSG_ROW_ESTIMATE_PX, useFindInPageUncull } from "@/components/tone/subrow-viewport-culler";
+import {
+  ToneThreadMinimap,
+  type LivingKbProposalDraft,
+  type MinimapTurnNode,
+} from "@/components/tone/thread-minimap";
 import { ToneAlert } from "@/components/ui/alert";
 import { ToneBadge } from "@/components/ui/badge";
 import { ToneCopyButton } from "@/components/ui/copy-button";
@@ -57,6 +64,13 @@ export interface ToneChatThreadMessage {
   editLabel?: string;
   actions?: React.ReactNode;
   meta?: React.ReactNode;
+  /** Optional structured Activity Rail steps rendered with 60fps SubRowViewportCuller & 6 breakout cards. */
+  activityItems?: ReadonlyArray<ActivityRailItem>;
+  /** Optional metadata; `isRecoveryInjected: true` renders as a compact recovery chip, never a user bubble. */
+  metadata?: {
+    isRecoveryInjected?: boolean;
+    [key: string]: unknown;
+  };
 }
 
 export interface ToneChatThreadProps {
@@ -72,6 +86,16 @@ export interface ToneChatThreadProps {
   stickThreshold?: number;
   /** Initial window size for long conversations (>80 messages default to latest 80 with load-more). */
   windowSize?: number;
+  /** Disables sub-row viewport culling inside long tool turns (e.g. print/debug). */
+  disableSubRowCulling?: boolean;
+  /** Keeps the trailing sub-rows mounted on first frame for <=16ms thread open at end. */
+  atEndFreshOpen?: boolean;
+  /** Shows the zero-first-frame-cost timeline minimap when `messages.length > 5`. */
+  showMinimap?: boolean;
+  /** Called when the user packs selected turns from the minimap into a quote bundle. */
+  onMinimapBundleQuote?: (bundleMarkdown: string, selectedIds: string[]) => void;
+  /** Called when the user creates an ADR-0007-S5 `pending_human_review` Living KB proposal from the minimap. */
+  onMinimapCreateKbProposal?: (draft: LivingKbProposalDraft) => void;
   emptyState?: React.ReactNode;
   onFeedback?: (messageId: string, value: ToneChatFeedback) => void;
   onRegenerate?: (messageId: string) => void;
@@ -89,6 +113,9 @@ interface ToneChatMessageRowProps {
   reduced: boolean;
   localeProp?: ToneLocale;
   resolvedStopLabel: string;
+  disableSubRowCulling: boolean;
+  atEndFreshOpen: boolean;
+  scrollContainerRef: React.RefObject<HTMLDivElement | null>;
   onStop?: () => void;
   onFeedbackToggle: (msg: ToneChatThreadMessage, target: "up" | "down") => void;
   onRegenerate?: (messageId: string) => void;
@@ -96,7 +123,7 @@ interface ToneChatMessageRowProps {
 
 /**
  * Memoized message row using pure CSS `@keyframes` + `content-visibility: auto`
- * instead of 3 nested Framer Motion layers per message, keeping 200-turn threads at 60 FPS.
+ * (`contain-intrinsic-size: auto 240px`) instead of nested Framer Motion layers per message.
  */
 const ToneChatMessageRow = React.memo(function ToneChatMessageRow({
   msg,
@@ -107,6 +134,9 @@ const ToneChatMessageRow = React.memo(function ToneChatMessageRow({
   reduced,
   localeProp,
   resolvedStopLabel,
+  disableSubRowCulling,
+  atEndFreshOpen,
+  scrollContainerRef,
   onStop,
   onFeedbackToggle,
   onRegenerate,
@@ -124,9 +154,20 @@ const ToneChatMessageRow = React.memo(function ToneChatMessageRow({
         ? Boolean(msg.copyText || msg.onEdit || msg.actions)
         : Boolean(msg.copyText || allowFeedback || canRegenerate || msg.actions)));
 
+  const rowStyle: React.CSSProperties | undefined = !isMsgStreaming
+    ? {
+        contentVisibility: "auto",
+        containIntrinsicSize: `auto ${MSG_ROW_ESTIMATE_PX}px`,
+      }
+    : undefined;
+
   if (isSystem) {
     return (
-      <div className="tone-chat-msg-item flex justify-center">
+      <div
+        data-message-id={msg.id}
+        style={rowStyle}
+        className="tone-chat-msg-item flex justify-center"
+      >
         <div
           style={{ fontSize: "var(--tone-text-sm)" }}
           className="rounded-[var(--tone-radius-sm)] border border-[var(--tone-border-subtle)] bg-[var(--tone-bg-subtle)] px-3 py-1 text-[var(--tone-ink-muted)]"
@@ -140,6 +181,8 @@ const ToneChatMessageRow = React.memo(function ToneChatMessageRow({
   return (
     <article
       data-role={msg.role}
+      data-message-id={msg.id}
+      style={rowStyle}
       className={toneCn(
         "flex flex-col gap-1.5",
         !isMsgStreaming && "tone-chat-msg-item",
@@ -160,6 +203,20 @@ const ToneChatMessageRow = React.memo(function ToneChatMessageRow({
       )}
 
       {msg.meta && !isUser && <div className="w-full space-y-2">{msg.meta}</div>}
+
+      {msg.activityItems && msg.activityItems.length > 0 && !isUser && (
+        <div className="w-full">
+          <ToneActivityRail
+            items={msg.activityItems}
+            turnId={msg.id}
+            streaming={isMsgStreaming}
+            disableCulling={disableSubRowCulling}
+            atEndFreshOpen={atEndFreshOpen}
+            scrollContainerRef={scrollContainerRef}
+            locale={localeProp}
+          />
+        </div>
+      )}
 
       <div
         className={toneCn(
@@ -217,7 +274,6 @@ const ToneChatMessageRow = React.memo(function ToneChatMessageRow({
 
       {showFooter && (
         <div className="mt-0.5 flex flex-wrap items-center gap-1.5">
-          {/* Message Version Branch Switcher */}
           {msg.branch && msg.branch.total > 1 && (
             <div
               role="group"
@@ -368,6 +424,29 @@ const ToneChatMessageRow = React.memo(function ToneChatMessageRow({
   );
 });
 
+type ThreadDisplayEntry =
+  | { kind: "message"; msg: ToneChatThreadMessage }
+  | { kind: "recovery"; id: string; count: number };
+
+function collapseRecoveryMessages(
+  list: ReadonlyArray<ToneChatThreadMessage>,
+): ThreadDisplayEntry[] {
+  const out: ThreadDisplayEntry[] = [];
+  for (const msg of list) {
+    if (msg.metadata?.isRecoveryInjected === true) {
+      const prev = out[out.length - 1];
+      if (prev && prev.kind === "recovery") {
+        prev.count += 1;
+      } else {
+        out.push({ kind: "recovery", id: resolveSendKey(msg), count: 1 });
+      }
+      continue;
+    }
+    out.push({ kind: "message", msg });
+  }
+  return out;
+}
+
 export function ToneChatThread({
   messages,
   threadKey,
@@ -376,6 +455,11 @@ export function ToneChatThread({
   stopLabel,
   stickThreshold = 64,
   windowSize = 80,
+  disableSubRowCulling = false,
+  atEndFreshOpen = false,
+  showMinimap = false,
+  onMinimapBundleQuote,
+  onMinimapCreateKbProposal,
   emptyState,
   onFeedback,
   onRegenerate,
@@ -386,6 +470,7 @@ export function ToneChatThread({
   const isZh = isToneZhLocale(useToneLocale(localeProp));
   const motionMode = useToneMotionMode();
   const reduced = motionMode !== "normal";
+  const { findInPageOpen } = useFindInPageUncull({ disabled: disableSubRowCulling });
 
   const scrollRef = React.useRef<HTMLDivElement | null>(null);
   const contentRef = React.useRef<HTMLDivElement | null>(null);
@@ -402,6 +487,13 @@ export function ToneChatThread({
   React.useEffect(() => {
     setVisibleLimit(windowSize);
   }, [threadKey, windowSize]);
+
+  // ⌘F / beforematch immediately expands full message history within 1 frame.
+  React.useEffect(() => {
+    if (findInPageOpen && visibleLimit < messages.length) {
+      setVisibleLimit(messages.length);
+    }
+  }, [findInPageOpen, visibleLimit, messages.length]);
 
   const unpinImmediately = React.useCallback(() => {
     programmaticScrollUntilRef.current = 0;
@@ -488,7 +580,6 @@ export function ToneChatThread({
     [unpinImmediately],
   );
 
-  // Reset auto-stick pin whenever switching conversations
   React.useEffect(() => {
     pinnedRef.current = true;
     setIsPinned(true);
@@ -499,7 +590,6 @@ export function ToneChatThread({
     return () => window.cancelAnimationFrame(raf);
   }, [threadKey, scrollToBottom]);
 
-  // Stick to bottom on new messages or streaming resize while pinned
   React.useEffect(() => {
     if (pinnedRef.current) {
       scrollToBottom(false);
@@ -537,12 +627,44 @@ export function ToneChatThread({
     [onFeedback],
   );
 
+  const handleJumpToMessage = React.useCallback(
+    (messageId: string) => {
+      const scroller = scrollRef.current;
+      if (!scroller) return;
+      const target = scroller.querySelector<HTMLElement>(
+        `[data-message-id="${messageId.replace(/"/g, '\\"')}"]`,
+      );
+      if (target && typeof target.scrollIntoView === "function") {
+        unpinImmediately();
+        target.scrollIntoView({ behavior: reduced ? "auto" : "smooth", block: "center" });
+      }
+    },
+    [reduced, unpinImmediately],
+  );
+
   const resolvedStopLabel = stopLabel ?? (isZh ? "停止生成" : "Stop generating");
-  const hiddenCount = messages.length > visibleLimit ? messages.length - visibleLimit : 0;
+  const effectiveLimit = findInPageOpen ? messages.length : visibleLimit;
+  const hiddenCount = messages.length > effectiveLimit ? messages.length - effectiveLimit : 0;
   const visibleMessages = React.useMemo(
     () => (hiddenCount > 0 ? messages.slice(hiddenCount) : messages),
     [hiddenCount, messages],
   );
+  const displayEntries = React.useMemo(
+    () => collapseRecoveryMessages(visibleMessages),
+    [visibleMessages],
+  );
+
+  const minimapNodes = React.useMemo<MinimapTurnNode[]>(() => {
+    if (!showMinimap || messages.length <= 5) return [];
+    return messages.map((m) => ({
+      id: m.id,
+      role: m.role,
+      content: m.copyText ?? (typeof m.content === "string" ? m.content : undefined),
+      timestamp: m.timestamp,
+      hasTool: Boolean(m.activityItems && m.activityItems.length > 0),
+      hasError: m.status === "error" || Boolean(m.error),
+    }));
+  }, [showMinimap, messages]);
 
   return (
     <div
@@ -597,8 +719,36 @@ export function ToneChatThread({
                   </button>
                 </div>
               )}
-              {visibleMessages.map((msg, idx) => {
-                const isLast = idx === visibleMessages.length - 1;
+              {displayEntries.map((entry, idx) => {
+                if (entry.kind === "recovery") {
+                  let recoveryText: string;
+                  if (entry.count > 1) {
+                    recoveryText = `Session recovered (${entry.count} restarts merged)`;
+                    if (isZh) {
+                      recoveryText = `会话已自动恢复（合并 ${entry.count} 次中断）`;
+                    }
+                  } else {
+                    recoveryText = "Session recovered";
+                    if (isZh) {
+                      recoveryText = "会话已自动恢复";
+                    }
+                  }
+                  return (
+                    <div
+                      key={`rec-${entry.id}`}
+                      data-slot="thread-recovery-chip"
+                      className="flex justify-center"
+                    >
+                      <span className="inline-flex items-center gap-1.5 rounded-[var(--tone-radius-pill)] border border-[var(--tone-border)] bg-[var(--tone-bg-subtle)] px-3 py-1 text-[length:var(--tone-text-xs)] text-[var(--tone-ink-muted)]">
+                        <RotateCcw size={12} strokeWidth={TONE_ICON_STROKE} absoluteStrokeWidth />
+                        <span>{recoveryText}</span>
+                      </span>
+                    </div>
+                  );
+                }
+
+                const msg = entry.msg;
+                const isLast = idx === displayEntries.length - 1;
                 const isMsgStreaming =
                   Boolean(msg.streaming) || (streaming && msg.role === "assistant" && isLast);
                 const fb =
@@ -614,6 +764,9 @@ export function ToneChatThread({
                     reduced={reduced}
                     localeProp={localeProp}
                     resolvedStopLabel={resolvedStopLabel}
+                    disableSubRowCulling={disableSubRowCulling || findInPageOpen}
+                    atEndFreshOpen={atEndFreshOpen}
+                    scrollContainerRef={scrollRef}
                     onStop={onStop}
                     onFeedbackToggle={handleFeedbackToggle}
                     onRegenerate={onRegenerate}
@@ -624,6 +777,20 @@ export function ToneChatThread({
           )}
         </div>
       </div>
+
+      {/* Zero-first-frame-cost Timeline Minimap (>5 messages) */}
+      {showMinimap && minimapNodes.length > 5 && (
+        <div className="pointer-events-auto absolute top-4 right-3 z-10">
+          <ToneThreadMinimap
+            messages={minimapNodes}
+            threadId={threadKey ?? undefined}
+            onJumpToMessage={handleJumpToMessage}
+            onBundleQuote={onMinimapBundleQuote}
+            onCreateKbProposal={onMinimapCreateKbProposal}
+            locale={localeProp}
+          />
+        </div>
+      )}
 
       {/* Overlay Glass Floating "Jump to Latest" Pill */}
       {!isPinned && (

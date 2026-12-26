@@ -33,10 +33,39 @@ export {
 } from "@/components/tone/agent-tree";
 
 export {
+  ACTIVITY_OUTPUT_TAIL_MAX_BYTES,
+  classifyActivityPhase,
+  formatActivityPhaseSummary,
+  getActivityItemCompositeKey,
+  groupActivityRailItems,
+  resolveActivityBreakoutKind,
+  ToneActivityRail,
+  truncateOutputTail64KiB,
+  useTurnSnapCollapse,
+  type ActivityBreakoutEntry,
+  type ActivityBreakoutKind,
+  type ActivityItemStatus,
+  type ActivityPhase,
+  type ActivityPhaseGroupEntry,
+  type ActivityRailEntry,
+  type ActivityRailItem,
+  type ToneActivityRailProps,
+  type UseTurnSnapCollapseOptions,
+  type UseTurnSnapCollapseReturn,
+} from "@/components/tone/activity-rail";
+
+export {
+  BACKGROUND_THREAD_FLUSH_MS,
+  buildToolPartKey,
   extractAiSdkMessageText,
   fromAiSdkMessages,
+  StreamingTurnStore,
   useAiStream,
+  useStreamingTurnSnapshot,
   useToneAiChat,
+  type StreamVisibilityTier,
+  type StreamingTurnSnapshot,
+  type StreamingTurnStoreOptions,
   type ToneAiChatStatus,
   type ToneAiSdkMessagePart,
   type ToneAiSdkUIMessage,
@@ -98,19 +127,87 @@ export {
 } from "@/components/tone/inline-review";
 
 export {
+  createMermaidThrottleScheduler,
+  extractMermaidNodeIdentity,
+  MERMAID_COMPILE_THROTTLE_MS,
+  MERMAID_MORPH_DURATION_MS,
+  MERMAID_MORPH_EASING,
+  MERMAID_MORPH_MAX_NODES,
+  morphMermaidSvg,
+  shouldSkipMermaidMorph,
+  type MermaidMorphOptions,
+  type MermaidMorphResult,
+  type MermaidThrottleScheduler,
+} from "@/components/tone/mermaid-morph";
+
+export {
   ToneReasoningPanel,
   type ToneReasoningPanelProps,
 } from "@/components/tone/reasoning-panel";
 
-export { ToneSourcesBar, type ToneSourcesBarProps } from "@/components/tone/sources-bar";
+export {
+  SHARED_TICK_INTERVAL_MS,
+  SharedTickClock,
+  sharedTickClock,
+  useSharedTickClock,
+  type SharedTickClockOptions,
+  type TickListener,
+} from "@/components/tone/shared-tick-clock";
+
+export {
+  ToneSourcesBar,
+  type ToneModifiedFileStat,
+  type ToneSourcesBarProps,
+  type ToneTurnTelemetry,
+} from "@/components/tone/sources-bar";
 
 export {
   healIncompleteStreamMarkdown,
+  splitIncrementalMarkdown,
   ToneStreamMarkdown,
   type ToneStreamCitation,
   type ToneStreamMarkdownArtifactPayload,
   type ToneStreamMarkdownProps,
 } from "@/components/tone/stream-markdown";
+
+export {
+  computeSubRowWindow,
+  CV_ROW_ESTIMATE_PX,
+  MSG_ROW_ESTIMATE_PX,
+  sharedSubRowHeightLRU,
+  shouldCullSubRow,
+  SUBROW_CULL_MARGIN_PX,
+  SUBROW_CULL_THRESHOLD,
+  SUBROW_HEIGHT_LRU_MAX,
+  SUBROW_TAIL_KEEP_COUNT,
+  SubRowHeightLRU,
+  useFindInPageUncull,
+  useSubRowViewportCuller,
+  type MeasuredSubRow,
+  type ShouldCullSubRowInput,
+  type SubRowWindowItem,
+  type SubRowWindowResult,
+  type UseFindInPageUncullOptions,
+  type UseFindInPageUncullResult,
+  type UseSubRowViewportCullerOptions,
+  type UseSubRowViewportCullerResult,
+} from "@/components/tone/subrow-viewport-culler";
+
+export {
+  buildMultiSelectQuoteBundle,
+  createLivingKbProposalDraft,
+  extractLazyTurnSnippet,
+  MINIMAP_CLOSE_DELAY_MS,
+  MINIMAP_GAP_DENSE_PX,
+  MINIMAP_GAP_NORMAL_PX,
+  MINIMAP_MAX_HEIGHT_PX,
+  MINIMAP_MIN_MESSAGES,
+  MINIMAP_PREVIEW_WIDTH_PX,
+  ToneThreadMinimap,
+  type LivingKbProposalDraft,
+  type MinimapTurnNode,
+  type ToneThreadMinimapProps,
+} from "@/components/tone/thread-minimap";
 
 export {
   ToneTokenMeter,
@@ -126,6 +223,12 @@ export {
   type ToneToolSearchResult,
   type ToneToolSqlResult,
 } from "@/components/tone/tool-call-card";
+
+export {
+  ToneToolTrace,
+  type ToneToolTraceProps,
+  type ToneToolTraceStep,
+} from "@/components/tone/tool-trace";
 
 export {
   ToneApprovalCard,
@@ -150,8 +253,6 @@ export {
 } from "@/components/ui/prompt-composer";
 
 export { ToneThinkingShimmer } from "@/components/ui/thinking-shimmer";
-
-export { ToneToolTrace, type ToneToolTraceStep } from "@/components/ui/tool-trace";
 
 export const TONE_AI_OFFICIAL_SLUGS = [
   "ai",

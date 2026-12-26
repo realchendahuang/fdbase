@@ -3,6 +3,11 @@
 /* @tone-ui-primitive */
 
 import { ToneCitationChip } from "@/components/tone/citation-chip";
+import {
+  createMermaidThrottleScheduler,
+  MERMAID_COMPILE_THROTTLE_MS,
+  morphMermaidSvg,
+} from "@/components/tone/mermaid-morph";
 import { ToneCopyButton } from "@/components/ui/copy-button";
 import { TONE_ICON_STROKE } from "@/components/ui/icons";
 import { toneCn } from "@/lib/tone-cn";
@@ -12,7 +17,7 @@ import {
   type ToneLocale,
   triggerToneSound,
 } from "@/lib/tone-format";
-import { triggerToneHaptic, useToneLocale } from "@/lib/tone-runtime";
+import { triggerToneHaptic, useToneLocale, useToneMotionMode } from "@/lib/tone-runtime";
 import { ExternalLink, Link2 } from "lucide-react";
 import * as React from "react";
 
@@ -39,7 +44,7 @@ export interface ToneStreamMarkdownProps {
   children?: string;
   /** Alternative prop alias for markdown string content */
   content?: string;
-  /** Render mode: `"streaming"` enables incomplete syntax healing (default), `"static"` renders verbatim */
+  /** Render mode: `"streaming"` enables incremental frozen-block + tail healing (default), `"static"` renders verbatim */
   mode?: "streaming" | "static";
   /** True while tokens are actively arriving; displays optional streaming caret */
   isAnimating?: boolean;
@@ -65,8 +70,82 @@ export interface ToneStreamMarkdownProps {
   onNavigateUri?: (uri: string) => void;
   /** Optional handler to open a fenced block inside `ToneArtifactCanvas` */
   onOpenArtifact?: (payload: ToneStreamMarkdownArtifactPayload) => void;
+  /** Optional Mermaid-to-SVG compiler enabling throttled `data-id` smooth SVG morphing. */
+  renderMermaidSvg?: (source: string) => Promise<string> | string;
+  /** Optional diagnostic callback fired whenever a frozen or active tail block renders. */
+  onBlockRender?: (info: { index: number; frozen: boolean }) => void;
   locale?: ToneLocale;
   className?: string;
+}
+
+/**
+ * Splits streaming Markdown into `frozenBlocks[]` (completed top-level paragraphs/fences/tables
+ * guaranteed not to change on future appends) and `activeTailRaw` (the live tail being streamed).
+ * Guarantees O(1) tail-only re-parsing per token.
+ */
+export function splitIncrementalMarkdown(
+  raw: string,
+  isStreaming: boolean,
+): { frozenBlocks: string[]; activeTailRaw: string } {
+  if (!raw) return { frozenBlocks: [], activeTailRaw: "" };
+
+  const normalized = raw.replace(/\r\n?/g, "\n");
+  const lines = normalized.split("\n");
+  const segments: string[] = [];
+
+  let currentLines: string[] = [];
+  let fenceChar: "`" | "~" | null = null;
+  let fenceLen = 0;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]!;
+    const trimmed = line.trimStart();
+
+    if (!fenceChar) {
+      const openMatch = trimmed.match(/^(`{3,}|~{3,})/);
+      if (openMatch) {
+        fenceChar = openMatch[1]![0] as "`" | "~";
+        fenceLen = openMatch[1]!.length;
+      }
+    } else {
+      const closeRe = new RegExp(`^${fenceChar}{${fenceLen},}\\s*$`);
+      if (closeRe.test(trimmed)) {
+        fenceChar = null;
+        fenceLen = 0;
+      }
+    }
+
+    if (!fenceChar && line.trim() === "") {
+      if (currentLines.length > 0) {
+        segments.push(currentLines.join("\n"));
+        currentLines = [];
+      }
+      continue;
+    }
+
+    currentLines.push(line);
+  }
+
+  if (currentLines.length > 0) {
+    segments.push(currentLines.join("\n"));
+  }
+
+  if (segments.length === 0) {
+    return { frozenBlocks: [], activeTailRaw: "" };
+  }
+
+  if (!isStreaming) {
+    return { frozenBlocks: segments, activeTailRaw: "" };
+  }
+
+  // If the raw stream ended with a blank line (`\n\n`) and no open fence, all segments are settled.
+  if (!fenceChar && /\n\s*\n$/.test(normalized)) {
+    return { frozenBlocks: segments, activeTailRaw: "" };
+  }
+
+  const activeTailRaw = segments[segments.length - 1] ?? "";
+  const frozenBlocks = segments.slice(0, -1);
+  return { frozenBlocks, activeTailRaw };
 }
 
 /**
@@ -351,14 +430,12 @@ function renderInlineNodes(
     seq += 1;
 
     if (match[1]) {
-      // Inline code
       out.push(
         <code key={key} data-streamdown="inline-code">
           {match[1].slice(1, -1)}
         </code>,
       );
     } else if (match[2]) {
-      // Markdown link [label](href)
       const label = match[3] ?? "";
       const rawHref = match[4] ?? "";
       if (rawHref.toLowerCase().startsWith("fdb://") && ctx.onNavigateUri) {
@@ -393,7 +470,6 @@ function renderInlineNodes(
         }
       }
     } else if (match[5]) {
-      // Bare fdb:// URI
       const uri = match[5];
       if (ctx.onNavigateUri) {
         out.push(
@@ -468,6 +544,357 @@ function resolveArtifactKind(lang: string): ToneStreamMarkdownArtifactPayload["k
   return "code";
 }
 
+function MermaidMorphPreview({
+  code,
+  renderMermaidSvg,
+}: {
+  code: string;
+  renderMermaidSvg: (source: string) => Promise<string> | string;
+}) {
+  const containerRef = React.useRef<HTMLDivElement | null>(null);
+  const motionMode = useToneMotionMode();
+  const reducedMotion = motionMode !== "normal";
+  const renderFnRef = React.useRef(renderMermaidSvg);
+  renderFnRef.current = renderMermaidSvg;
+  const latestCodeRef = React.useRef(code);
+  latestCodeRef.current = code;
+
+  const schedulerRef = React.useRef<ReturnType<typeof createMermaidThrottleScheduler> | null>(null);
+
+  React.useEffect(() => {
+    let disposed = false;
+    const scheduler = createMermaidThrottleScheduler((src) => {
+      Promise.resolve(renderFnRef.current(src))
+        .then((svgMarkup) => {
+          if (disposed || !containerRef.current || !svgMarkup) return;
+          morphMermaidSvg(containerRef.current, svgMarkup, { reducedMotion });
+        })
+        .catch(() => {
+          // Keep previous valid SVG frame intact during partial Mermaid tokens.
+        });
+    }, MERMAID_COMPILE_THROTTLE_MS);
+    schedulerRef.current = scheduler;
+    scheduler.schedule(latestCodeRef.current);
+
+    return () => {
+      disposed = true;
+      scheduler.cancel();
+      schedulerRef.current = null;
+    };
+  }, [reducedMotion]);
+
+  React.useEffect(() => {
+    schedulerRef.current?.schedule(code);
+  }, [code]);
+
+  return (
+    <div
+      ref={containerRef}
+      data-slot="tone-mermaid-morph"
+      className="overflow-x-auto bg-[var(--tone-bg-surface)] p-3.5"
+    />
+  );
+}
+
+interface BlockRenderOptions {
+  inlineCtx: InlineCtx;
+  isZh: boolean;
+  controls: boolean;
+  codeBlockMaxHeight: number;
+  tableMaxHeight: number;
+  lineNumbers: boolean;
+  onOpenArtifact?: (payload: ToneStreamMarkdownArtifactPayload) => void;
+  renderMermaidSvg?: (source: string) => Promise<string> | string;
+  showCaret: boolean;
+  caret?: "block" | "circle" | boolean;
+}
+
+function renderParsedBlocks(
+  blocks: ReadonlyArray<StreamBlock>,
+  keyPrefix: string,
+  opts: BlockRenderOptions,
+): React.ReactNode {
+  const {
+    inlineCtx,
+    isZh,
+    controls,
+    codeBlockMaxHeight,
+    tableMaxHeight,
+    lineNumbers,
+    onOpenArtifact,
+    renderMermaidSvg,
+    showCaret,
+    caret,
+  } = opts;
+
+  const renderHeading = (
+    level: 1 | 2 | 3 | 4 | 5 | 6,
+    text: string,
+    key: string,
+  ): React.ReactNode => {
+    const nodes = renderInlineNodes(text, inlineCtx, key);
+    const headingClasses: Record<1 | 2 | 3 | 4 | 5 | 6, string> = {
+      1: "mt-4 mb-2 text-[length:var(--tone-text-xl)] font-semibold tracking-[var(--tone-tracking-heading)] text-[var(--tone-ink)]",
+      2: "mt-3.5 mb-1.5 text-[length:var(--tone-text-lg)] font-semibold tracking-[var(--tone-tracking-heading)] text-[var(--tone-ink)]",
+      3: "mt-3 mb-1 text-[length:var(--tone-text-base)] font-semibold text-[var(--tone-ink)]",
+      4: "mt-2.5 mb-1 text-[length:var(--tone-text-caption)] font-semibold text-[var(--tone-ink)]",
+      5: "mt-2 mb-1 text-[length:var(--tone-text-caption)] font-semibold text-[var(--tone-ink-secondary)]",
+      6: "mt-2 mb-1 text-[length:var(--tone-text-sm)] font-semibold text-[var(--tone-ink-muted)]",
+    };
+    return React.createElement(`h${level}`, { key, className: headingClasses[level] }, nodes);
+  };
+
+  return blocks.map((block, idx) => {
+    const key = `${keyPrefix}-${idx}`;
+    const isLast = idx === blocks.length - 1;
+
+    if (block.type === "heading") {
+      return renderHeading(block.level, block.text, key);
+    }
+
+    if (block.type === "hr") {
+      return <hr key={key} className="my-4 border-0 border-t border-[var(--tone-border)]" />;
+    }
+
+    if (block.type === "blockquote") {
+      return (
+        <blockquote
+          key={key}
+          className="my-3 border-s-2 border-[var(--tone-border-strong)] ps-3.5 text-[var(--tone-ink-secondary)]"
+        >
+          {block.lines.map((line, lIdx) => (
+            <p key={`${key}-q-${lIdx}`} className="my-1">
+              {renderInlineNodes(line, inlineCtx, `${key}-q-${lIdx}`)}
+            </p>
+          ))}
+        </blockquote>
+      );
+    }
+
+    if (block.type === "list") {
+      const Tag = block.ordered ? "ol" : "ul";
+      return (
+        <Tag
+          key={key}
+          className={toneCn("my-2 space-y-1 ps-5", block.ordered ? "list-decimal" : "list-disc")}
+        >
+          {block.items.map((item, lIdx) => (
+            <li key={`${key}-li-${lIdx}`} className="text-[var(--tone-ink)]">
+              {item.checked !== undefined ? (
+                <span className="inline-flex items-start gap-2">
+                  <input
+                    type="checkbox"
+                    checked={item.checked}
+                    readOnly
+                    aria-label={item.text}
+                    className="mt-1 h-3.5 w-3.5 rounded-[var(--tone-radius-sm)] border-[var(--tone-border-strong)] accent-[var(--tone-accent)]"
+                  />
+                  <span>{renderInlineNodes(item.text, inlineCtx, `${key}-li-${lIdx}`)}</span>
+                </span>
+              ) : (
+                renderInlineNodes(item.text, inlineCtx, `${key}-li-${lIdx}`)
+              )}
+            </li>
+          ))}
+        </Tag>
+      );
+    }
+
+    if (block.type === "table") {
+      return (
+        <figure
+          key={key}
+          data-streamdown="table-wrapper"
+          className="my-3 overflow-hidden rounded-[var(--tone-radius-lg)] border border-[var(--tone-border)] bg-[var(--tone-bg-surface)]"
+        >
+          <div style={{ maxHeight: tableMaxHeight }} className="tone-scrollbar overflow-auto">
+            <table>
+              <thead>
+                <tr>
+                  {block.headers.map((header, hIdx) => (
+                    <th
+                      key={`${key}-th-${hIdx}`}
+                      style={{ textAlign: block.alignments[hIdx] ?? "left" }}
+                    >
+                      {renderInlineNodes(header, inlineCtx, `${key}-th-${hIdx}`)}
+                    </th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {block.rows.map((row, rIdx) => (
+                  <tr key={`${key}-tr-${rIdx}`}>
+                    {block.headers.map((_, cIdx) => (
+                      <td
+                        key={`${key}-td-${rIdx}-${cIdx}`}
+                        style={{ textAlign: block.alignments[cIdx] ?? "left" }}
+                      >
+                        {renderInlineNodes(row[cIdx] ?? "", inlineCtx, `${key}-td-${rIdx}-${cIdx}`)}
+                      </td>
+                    ))}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </figure>
+      );
+    }
+
+    if (block.type === "code") {
+      const codeLines = block.code.split("\n");
+      const isMermaid = block.lang.toLowerCase() === "mermaid";
+      return (
+        <figure
+          key={key}
+          data-streamdown="code-block"
+          className="my-3 overflow-hidden rounded-[var(--tone-radius-xl)] border border-[var(--tone-border)] bg-[var(--tone-bg-subtle)]"
+        >
+          <div
+            data-streamdown="code-block-header"
+            className="flex h-9 items-center justify-between gap-2 border-b border-[var(--tone-border-subtle)] px-3.5 text-[var(--tone-ink-muted)]"
+          >
+            <span
+              style={{ fontFamily: "var(--tone-font-mono)", fontSize: "var(--tone-text-sm)" }}
+              className="truncate font-medium"
+            >
+              {block.lang || (isZh ? "代码" : "text")}
+            </span>
+            {controls && (
+              <div data-streamdown="code-block-actions" className="flex items-center gap-1">
+                {onOpenArtifact && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onOpenArtifact({
+                        kind: resolveArtifactKind(block.lang),
+                        language: block.lang || "text",
+                        content: block.code,
+                        title: block.lang ? `${block.lang.toUpperCase()} Artifact` : undefined,
+                      })
+                    }
+                    aria-label={isZh ? "在画布中打开" : "Open in canvas"}
+                    className="tone-focus tone-touch-target inline-flex cursor-pointer items-center gap-1 rounded-[var(--tone-radius-sm)] px-2 py-1 text-[length:var(--tone-text-sm)] text-[var(--tone-ink-muted)] transition-colors duration-[var(--tone-dur-micro)] hover:bg-[var(--tone-bg-hover)] hover:text-[var(--tone-ink)]"
+                  >
+                    <ExternalLink size={12} strokeWidth={TONE_ICON_STROKE} absoluteStrokeWidth />
+                    <span>{isZh ? "画布" : "Canvas"}</span>
+                  </button>
+                )}
+                <ToneCopyButton
+                  value={block.code}
+                  label={isZh ? "复制" : "Copy"}
+                  copiedLabel={isZh ? "已复制" : "Copied"}
+                  variant="ghost"
+                  size="sm"
+                />
+              </div>
+            )}
+          </div>
+          {isMermaid && renderMermaidSvg ? (
+            <MermaidMorphPreview code={block.code} renderMermaidSvg={renderMermaidSvg} />
+          ) : (
+            <div
+              data-streamdown="code-block-body"
+              style={{ maxHeight: codeBlockMaxHeight }}
+              className="tone-scrollbar overflow-auto bg-[var(--tone-bg-surface)] p-3.5 text-[length:var(--tone-text-sm)]"
+            >
+              <pre
+                style={{ fontFamily: "var(--tone-font-mono)" }}
+                className="m-0 text-[var(--tone-ink)]"
+              >
+                {lineNumbers ? (
+                  <code className="grid gap-0.5">
+                    {codeLines.map((cl, cIdx) => (
+                      <span key={`${key}-cl-${cIdx}`} className="flex gap-3">
+                        <span className="tone-tabular w-7 shrink-0 text-end text-[var(--tone-ink-muted)] select-none">
+                          {cIdx + 1}
+                        </span>
+                        <span className="whitespace-pre">{cl}</span>
+                      </span>
+                    ))}
+                  </code>
+                ) : (
+                  <code className="whitespace-pre">{block.code}</code>
+                )}
+              </pre>
+            </div>
+          )}
+        </figure>
+      );
+    }
+
+    const paraLines = block.text.split("\n");
+    return (
+      <p key={key} className="my-0 text-[var(--tone-ink)]">
+        {paraLines.map((pl, pIdx) => (
+          <React.Fragment key={`${key}-p-${pIdx}`}>
+            {pIdx > 0 && <br />}
+            {renderInlineNodes(pl, inlineCtx, `${key}-p-${pIdx}`)}
+          </React.Fragment>
+        ))}
+        {isLast && showCaret && (
+          <span
+            aria-hidden="true"
+            data-caret={caret === "circle" ? "circle" : "block"}
+            className={toneCn(
+              "tone-stream-caret ms-1 inline-block align-baseline",
+              caret === "circle" && "h-2 w-2 rounded-full",
+            )}
+          />
+        )}
+      </p>
+    );
+  });
+}
+
+interface FrozenMarkdownBlockProps {
+  index: number;
+  rawBlock: string;
+  inlineCtx: InlineCtx;
+  isZh: boolean;
+  controls: boolean;
+  codeBlockMaxHeight: number;
+  tableMaxHeight: number;
+  lineNumbers: boolean;
+  onOpenArtifact?: (payload: ToneStreamMarkdownArtifactPayload) => void;
+  renderMermaidSvg?: (source: string) => Promise<string> | string;
+  onBlockRender?: (info: { index: number; frozen: boolean }) => void;
+}
+
+const FrozenMarkdownBlock = React.memo(function FrozenMarkdownBlock({
+  index,
+  rawBlock,
+  inlineCtx,
+  isZh,
+  controls,
+  codeBlockMaxHeight,
+  tableMaxHeight,
+  lineNumbers,
+  onOpenArtifact,
+  renderMermaidSvg,
+  onBlockRender,
+}: FrozenMarkdownBlockProps) {
+  onBlockRender?.({ index, frozen: true });
+
+  const parsedBlocks = React.useMemo(() => parseMarkdownBlocks(rawBlock), [rawBlock]);
+
+  return (
+    <div data-slot="tone-md-frozen-block" data-block-index={index}>
+      {renderParsedBlocks(parsedBlocks, `frz-${index}`, {
+        inlineCtx,
+        isZh,
+        controls,
+        codeBlockMaxHeight,
+        tableMaxHeight,
+        lineNumbers,
+        onOpenArtifact,
+        renderMermaidSvg,
+        showCaret: false,
+      })}
+    </div>
+  );
+});
+
 export function ToneStreamMarkdown({
   children,
   content,
@@ -484,21 +911,33 @@ export function ToneStreamMarkdown({
   onSelectCitation,
   onNavigateUri,
   onOpenArtifact,
+  renderMermaidSvg,
+  onBlockRender,
   locale,
   className = "",
 }: ToneStreamMarkdownProps) {
   const activeLocale = useToneLocale(locale);
   const isZh = isToneZhLocale(activeLocale);
   const rawMarkdown = children ?? content ?? "";
+  const isStreamingMode = mode === "streaming" || isAnimating;
 
-  const effectiveMarkdown = React.useMemo(() => {
-    if (parseIncompleteMarkdown && (mode === "streaming" || isAnimating)) {
-      return healIncompleteStreamMarkdown(rawMarkdown);
+  const { frozenBlocks, activeTailRaw } = React.useMemo(
+    () => splitIncrementalMarkdown(rawMarkdown, isStreamingMode),
+    [rawMarkdown, isStreamingMode],
+  );
+
+  const healedTail = React.useMemo(() => {
+    if (!activeTailRaw) return "";
+    if (parseIncompleteMarkdown && isStreamingMode) {
+      return healIncompleteStreamMarkdown(activeTailRaw);
     }
-    return rawMarkdown;
-  }, [rawMarkdown, parseIncompleteMarkdown, mode, isAnimating]);
+    return activeTailRaw;
+  }, [activeTailRaw, parseIncompleteMarkdown, isStreamingMode]);
 
-  const blocks = React.useMemo(() => parseMarkdownBlocks(effectiveMarkdown), [effectiveMarkdown]);
+  const tailBlocks = React.useMemo(
+    () => (healedTail ? parseMarkdownBlocks(healedTail) : []),
+    [healedTail],
+  );
 
   const citationMap = React.useMemo(() => {
     const map = new Map<number, ToneStreamCitation>();
@@ -522,28 +961,16 @@ export function ToneStreamMarkdown({
 
   const showCaret = isAnimating && caret !== false;
 
-  const renderHeading = (
-    level: 1 | 2 | 3 | 4 | 5 | 6,
-    text: string,
-    key: string,
-  ): React.ReactNode => {
-    const nodes = renderInlineNodes(text, inlineCtx, key);
-    const headingClasses: Record<1 | 2 | 3 | 4 | 5 | 6, string> = {
-      1: "mt-4 mb-2 text-[length:var(--tone-text-xl)] font-semibold tracking-[var(--tone-tracking-heading)] text-[var(--tone-ink)]",
-      2: "mt-3.5 mb-1.5 text-[length:var(--tone-text-lg)] font-semibold tracking-[var(--tone-tracking-heading)] text-[var(--tone-ink)]",
-      3: "mt-3 mb-1 text-[length:var(--tone-text-base)] font-semibold text-[var(--tone-ink)]",
-      4: "mt-2.5 mb-1 text-[length:var(--tone-text-caption)] font-semibold text-[var(--tone-ink)]",
-      5: "mt-2 mb-1 text-[length:var(--tone-text-caption)] font-semibold text-[var(--tone-ink-secondary)]",
-      6: "mt-2 mb-1 text-[length:var(--tone-text-sm)] font-semibold text-[var(--tone-ink-muted)]",
-    };
-    return React.createElement(`h${level}`, { key, className: headingClasses[level] }, nodes);
-  };
+  if (tailBlocks.length > 0) {
+    onBlockRender?.({ index: frozenBlocks.length, frozen: false });
+  }
 
   return (
     <div
       data-slot="tone-stream-markdown"
       data-tone-stream-markdown="true"
       data-streaming={isAnimating ? "true" : "false"}
+      data-frozen-count={frozenBlocks.length}
       style={{
         fontSize: size === "sm" ? "var(--tone-text-caption)" : "var(--tone-text-base)",
       }}
@@ -555,216 +982,41 @@ export function ToneStreamMarkdown({
         className,
       )}
     >
-      {blocks.map((block, idx) => {
-        const key = `blk-${idx}`;
-        const isLast = idx === blocks.length - 1;
+      {frozenBlocks.map((blockRaw, idx) => (
+        <FrozenMarkdownBlock
+          key={`frz-${idx}`}
+          index={idx}
+          rawBlock={blockRaw}
+          inlineCtx={inlineCtx}
+          isZh={isZh}
+          controls={controls}
+          codeBlockMaxHeight={codeBlockMaxHeight}
+          tableMaxHeight={tableMaxHeight}
+          lineNumbers={lineNumbers}
+          onOpenArtifact={onOpenArtifact}
+          renderMermaidSvg={renderMermaidSvg}
+          onBlockRender={onBlockRender}
+        />
+      ))}
 
-        if (block.type === "heading") {
-          return renderHeading(block.level, block.text, key);
-        }
+      {tailBlocks.length > 0 && (
+        <div data-slot="tone-md-active-tail">
+          {renderParsedBlocks(tailBlocks, "tail", {
+            inlineCtx,
+            isZh,
+            controls,
+            codeBlockMaxHeight,
+            tableMaxHeight,
+            lineNumbers,
+            onOpenArtifact,
+            renderMermaidSvg,
+            showCaret,
+            caret,
+          })}
+        </div>
+      )}
 
-        if (block.type === "hr") {
-          return <hr key={key} className="my-4 border-0 border-t border-[var(--tone-border)]" />;
-        }
-
-        if (block.type === "blockquote") {
-          return (
-            <blockquote
-              key={key}
-              className="my-3 border-s-2 border-[var(--tone-border-strong)] ps-3.5 text-[var(--tone-ink-secondary)]"
-            >
-              {block.lines.map((line, lIdx) => (
-                <p key={`${key}-q-${lIdx}`} className="my-1">
-                  {renderInlineNodes(line, inlineCtx, `${key}-q-${lIdx}`)}
-                </p>
-              ))}
-            </blockquote>
-          );
-        }
-
-        if (block.type === "list") {
-          const Tag = block.ordered ? "ol" : "ul";
-          return (
-            <Tag
-              key={key}
-              className={toneCn(
-                "my-2 space-y-1 ps-5",
-                block.ordered ? "list-decimal" : "list-disc",
-              )}
-            >
-              {block.items.map((item, lIdx) => (
-                <li key={`${key}-li-${lIdx}`} className="text-[var(--tone-ink)]">
-                  {item.checked !== undefined ? (
-                    <span className="inline-flex items-start gap-2">
-                      <input
-                        type="checkbox"
-                        checked={item.checked}
-                        readOnly
-                        aria-label={item.text}
-                        className="mt-1 h-3.5 w-3.5 rounded-[var(--tone-radius-sm)] border-[var(--tone-border-strong)] accent-[var(--tone-accent)]"
-                      />
-                      <span>{renderInlineNodes(item.text, inlineCtx, `${key}-li-${lIdx}`)}</span>
-                    </span>
-                  ) : (
-                    renderInlineNodes(item.text, inlineCtx, `${key}-li-${lIdx}`)
-                  )}
-                </li>
-              ))}
-            </Tag>
-          );
-        }
-
-        if (block.type === "table") {
-          return (
-            <figure
-              key={key}
-              data-streamdown="table-wrapper"
-              className="my-3 overflow-hidden rounded-[var(--tone-radius-lg)] border border-[var(--tone-border)] bg-[var(--tone-bg-surface)]"
-            >
-              <div style={{ maxHeight: tableMaxHeight }} className="tone-scrollbar overflow-auto">
-                <table>
-                  <thead>
-                    <tr>
-                      {block.headers.map((header, hIdx) => (
-                        <th
-                          key={`${key}-th-${hIdx}`}
-                          style={{ textAlign: block.alignments[hIdx] ?? "left" }}
-                        >
-                          {renderInlineNodes(header, inlineCtx, `${key}-th-${hIdx}`)}
-                        </th>
-                      ))}
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {block.rows.map((row, rIdx) => (
-                      <tr key={`${key}-tr-${rIdx}`}>
-                        {block.headers.map((_, cIdx) => (
-                          <td
-                            key={`${key}-td-${rIdx}-${cIdx}`}
-                            style={{ textAlign: block.alignments[cIdx] ?? "left" }}
-                          >
-                            {renderInlineNodes(
-                              row[cIdx] ?? "",
-                              inlineCtx,
-                              `${key}-td-${rIdx}-${cIdx}`,
-                            )}
-                          </td>
-                        ))}
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </figure>
-          );
-        }
-
-        if (block.type === "code") {
-          const codeLines = block.code.split("\n");
-          return (
-            <figure
-              key={key}
-              data-streamdown="code-block"
-              className="my-3 overflow-hidden rounded-[var(--tone-radius-xl)] border border-[var(--tone-border)] bg-[var(--tone-bg-subtle)]"
-            >
-              <div
-                data-streamdown="code-block-header"
-                className="flex h-9 items-center justify-between gap-2 border-b border-[var(--tone-border-subtle)] px-3.5 text-[var(--tone-ink-muted)]"
-              >
-                <span
-                  style={{ fontFamily: "var(--tone-font-mono)", fontSize: "var(--tone-text-sm)" }}
-                  className="truncate font-medium"
-                >
-                  {block.lang || (isZh ? "代码" : "text")}
-                </span>
-                {controls && (
-                  <div data-streamdown="code-block-actions" className="flex items-center gap-1">
-                    {onOpenArtifact && (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          onOpenArtifact({
-                            kind: resolveArtifactKind(block.lang),
-                            language: block.lang || "text",
-                            content: block.code,
-                            title: block.lang ? `${block.lang.toUpperCase()} Artifact` : undefined,
-                          })
-                        }
-                        aria-label={isZh ? "在画布中打开" : "Open in canvas"}
-                        className="tone-focus tone-touch-target inline-flex cursor-pointer items-center gap-1 rounded-[var(--tone-radius-sm)] px-2 py-1 text-[length:var(--tone-text-sm)] text-[var(--tone-ink-muted)] transition-colors duration-[var(--tone-dur-micro)] hover:bg-[var(--tone-bg-hover)] hover:text-[var(--tone-ink)]"
-                      >
-                        <ExternalLink
-                          size={12}
-                          strokeWidth={TONE_ICON_STROKE}
-                          absoluteStrokeWidth
-                        />
-                        <span>{isZh ? "画布" : "Canvas"}</span>
-                      </button>
-                    )}
-                    <ToneCopyButton
-                      value={block.code}
-                      label={isZh ? "复制" : "Copy"}
-                      copiedLabel={isZh ? "已复制" : "Copied"}
-                      variant="ghost"
-                      size="sm"
-                    />
-                  </div>
-                )}
-              </div>
-              <div
-                data-streamdown="code-block-body"
-                style={{ maxHeight: codeBlockMaxHeight }}
-                className="tone-scrollbar overflow-auto bg-[var(--tone-bg-surface)] p-3.5 text-[length:var(--tone-text-sm)]"
-              >
-                <pre
-                  style={{ fontFamily: "var(--tone-font-mono)" }}
-                  className="m-0 text-[var(--tone-ink)]"
-                >
-                  {lineNumbers ? (
-                    <code className="grid gap-0.5">
-                      {codeLines.map((cl, cIdx) => (
-                        <span key={`${key}-cl-${cIdx}`} className="flex gap-3">
-                          <span className="tone-tabular w-7 shrink-0 text-end text-[var(--tone-ink-muted)] select-none">
-                            {cIdx + 1}
-                          </span>
-                          <span className="whitespace-pre">{cl}</span>
-                        </span>
-                      ))}
-                    </code>
-                  ) : (
-                    <code className="whitespace-pre">{block.code}</code>
-                  )}
-                </pre>
-              </div>
-            </figure>
-          );
-        }
-
-        // Paragraph
-        const paraLines = block.text.split("\n");
-        return (
-          <p key={key} className="my-0 text-[var(--tone-ink)]">
-            {paraLines.map((pl, pIdx) => (
-              <React.Fragment key={`${key}-p-${pIdx}`}>
-                {pIdx > 0 && <br />}
-                {renderInlineNodes(pl, inlineCtx, `${key}-p-${pIdx}`)}
-              </React.Fragment>
-            ))}
-            {isLast && showCaret && (
-              <span
-                aria-hidden="true"
-                data-caret={caret === "circle" ? "circle" : "block"}
-                className={toneCn(
-                  "tone-stream-caret ms-1 inline-block align-baseline",
-                  caret === "circle" && "h-2 w-2 rounded-full",
-                )}
-              />
-            )}
-          </p>
-        );
-      })}
-
-      {blocks.length === 0 && showCaret && (
+      {frozenBlocks.length === 0 && tailBlocks.length === 0 && showCaret && (
         <span aria-hidden="true" className="tone-stream-caret inline-block align-baseline" />
       )}
     </div>

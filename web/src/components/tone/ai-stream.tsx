@@ -10,15 +10,19 @@ import {
 } from "@/components/tone/inline-review";
 import {
   healIncompleteStreamMarkdown,
+  splitIncrementalMarkdown,
   ToneStreamMarkdown,
   type ToneStreamCitation,
   type ToneStreamMarkdownArtifactPayload,
   type ToneStreamMarkdownProps,
 } from "@/components/tone/stream-markdown";
+import { buildToolPartKey, type ToolPartKeyInput } from "@/components/ui/thread-state-ledger";
 import * as React from "react";
 
 export {
+  buildToolPartKey,
   healIncompleteStreamMarkdown,
+  splitIncrementalMarkdown,
   ToneInlineReview,
   ToneStreamMarkdown,
   type ToneInlineReviewProps,
@@ -27,12 +31,18 @@ export {
   type ToneStreamCitation,
   type ToneStreamMarkdownArtifactPayload,
   type ToneStreamMarkdownProps,
+  type ToolPartKeyInput,
 };
 
 /* ==========================================================================
- * Tone UI v1.3 — Zero-Flicker AI Streaming Hooks & AI SDK Message Bridge
- *   Zero external runtime dependencies (tree-shakeable, <= 2KB gzip)
+ * Tone UI v1.3 — Zero-Flicker AI Streaming Store, 3-Tier Offscreen Throttling
+ *                & AI SDK Message Bridge (ADR-0017 PR-08)
  * ========================================================================== */
+
+/** Silent throttle interval for foreground non-active background threads (500ms). */
+export const BACKGROUND_THREAD_FLUSH_MS = 500;
+
+export type StreamVisibilityTier = "foreground-active" | "foreground-background" | "hidden";
 
 export interface ToneAiSdkMessagePart {
   type: string;
@@ -60,6 +70,8 @@ export interface ToneAiSdkUIMessage {
 }
 
 export interface ToneNormalizedAiToolPart {
+  /** Composite 4-tuple key (`runId:messageId:partIndex:toolCallId`) preventing DeepSeek `call_0` collisions. */
+  partKey: string;
   type: string;
   toolCallId?: string;
   toolName?: string;
@@ -95,10 +107,13 @@ export interface ToneNormalizedAiMessage {
 }
 
 /**
- * Extracts concatenated text, reasoning, tool invocations, files, and source citations
- * from a Vercel AI SDK-compatible `UIMessage`.
+ * Extracts concatenated text, reasoning, tool invocations (with 4-tuple composite keys),
+ * files, and source citations from a Vercel AI SDK-compatible `UIMessage`.
  */
-export function extractAiSdkMessageText(message: ToneAiSdkUIMessage): {
+export function extractAiSdkMessageText(
+  message: ToneAiSdkUIMessage,
+  runId?: string,
+): {
   content: string;
   reasoning?: string;
   toolParts?: ToneNormalizedAiToolPart[];
@@ -111,8 +126,9 @@ export function extractAiSdkMessageText(message: ToneAiSdkUIMessage): {
   const files: ToneNormalizedAiFilePart[] = [];
   const sources: ToneNormalizedAiSourcePart[] = [];
 
-  for (const part of message.parts ?? []) {
-    const raw = part as Record<string, unknown>;
+  const parts = message.parts ?? [];
+  for (let partIndex = 0; partIndex < parts.length; partIndex += 1) {
+    const raw = parts[partIndex] as Record<string, unknown>;
     const type = typeof raw.type === "string" ? raw.type : "";
     if (type === "text" && typeof raw.text === "string") {
       textParts.push(raw.text);
@@ -140,9 +156,16 @@ export function extractAiSdkMessageText(message: ToneAiSdkUIMessage): {
         filename: typeof raw.filename === "string" ? raw.filename : undefined,
       });
     } else if (type.startsWith("tool-") || type === "dynamic-tool") {
+      const toolCallId = typeof raw.toolCallId === "string" ? raw.toolCallId : undefined;
       toolParts.push({
+        partKey: buildToolPartKey({
+          runId: typeof raw.runId === "string" ? raw.runId : runId,
+          messageId: message.id,
+          partIndex,
+          toolCallId,
+        }),
         type,
-        toolCallId: typeof raw.toolCallId === "string" ? raw.toolCallId : undefined,
+        toolCallId,
         toolName:
           typeof raw.toolName === "string"
             ? raw.toolName
@@ -179,9 +202,10 @@ export function extractAiSdkMessageText(message: ToneAiSdkUIMessage): {
  */
 export function fromAiSdkMessages(
   messages: ReadonlyArray<ToneAiSdkUIMessage>,
+  runId?: string,
 ): ToneNormalizedAiMessage[] {
   return messages.map((msg) => {
-    const { content, reasoning, toolParts, files, sources } = extractAiSdkMessageText(msg);
+    const { content, reasoning, toolParts, files, sources } = extractAiSdkMessageText(msg, runId);
     const role: ToneNormalizedAiMessage["role"] =
       msg.role === "user" ? "user" : msg.role === "system" ? "system" : "assistant";
     return {
@@ -194,6 +218,358 @@ export function fromAiSdkMessages(
       ...(sources ? { sources } : {}),
     };
   });
+}
+
+/* ==========================================================================
+ * Isolated StreamingTurnStore with 3-Tier Offscreen Throttling
+ * ========================================================================== */
+
+export interface StreamingTurnSnapshot {
+  threadId: string;
+  messageId: string;
+  runId?: string;
+  content: string;
+  reasoning: string;
+  status: ToneAiStreamStatus;
+  deltaCount: number;
+  flushCount: number;
+  updatedAt: number;
+}
+
+export interface StreamingTurnStoreOptions {
+  backgroundThrottleMs?: number;
+  getVisibilityState?: () => DocumentVisibilityState;
+  now?: () => number;
+}
+
+interface InternalTurnEntry {
+  threadId: string;
+  messageId: string;
+  runId?: string;
+  content: string;
+  reasoning: string;
+  status: ToneAiStreamStatus;
+  deltaCount: number;
+  flushCount: number;
+  updatedAt: number;
+  dirty: boolean;
+  snapshot: StreamingTurnSnapshot;
+}
+
+/**
+ * Dedicated streaming delta store isolating high-frequency token updates from
+ * the frozen historical message array, with 3-tier visibility throttling:
+ * 1. Foreground active thread -> 16.6ms RAF coalescing
+ * 2. Foreground non-active background thread -> 500ms silent throttle (0 active DOM flushes)
+ * 3. Hidden tab (`document.visibilityState === "hidden"`) -> completely paused DOM flush
+ */
+export class StreamingTurnStore {
+  private readonly turns = new Map<string, InternalTurnEntry>();
+  private readonly threadListeners = new Map<string, Set<() => void>>();
+  private readonly globalListeners = new Set<() => void>();
+
+  private readonly backgroundThrottleMs: number;
+  private readonly getVisibilityState: () => DocumentVisibilityState;
+  private readonly nowFn: () => number;
+
+  private activeThreadId: string | null = null;
+  private rafId: number | null = null;
+  private bgTimerId: ReturnType<typeof setTimeout> | null = null;
+  private visibilityBound = false;
+
+  constructor(options: StreamingTurnStoreOptions = {}) {
+    this.backgroundThrottleMs = Math.max(
+      50,
+      options.backgroundThrottleMs ?? BACKGROUND_THREAD_FLUSH_MS,
+    );
+    this.getVisibilityState =
+      options.getVisibilityState ??
+      (() => (typeof document !== "undefined" ? document.visibilityState : "visible"));
+    this.nowFn = options.now ?? (() => Date.now());
+  }
+
+  private readonly handleVisibilityChange = (): void => {
+    if (this.getVisibilityState() === "hidden") {
+      this.cancelPendingTimers();
+      return;
+    }
+    // Returning to foreground: immediately commit all dirty turns in a single sync pass.
+    this.flushAllDirty();
+  };
+
+  private bindVisibility(): void {
+    if (this.visibilityBound || typeof document === "undefined") return;
+    document.addEventListener("visibilitychange", this.handleVisibilityChange);
+    this.visibilityBound = true;
+  }
+
+  private unbindVisibilityIfIdle(): void {
+    if (!this.visibilityBound || typeof document === "undefined") return;
+    if (this.globalListeners.size === 0 && this.threadListeners.size === 0) {
+      document.removeEventListener("visibilitychange", this.handleVisibilityChange);
+      this.visibilityBound = false;
+    }
+  }
+
+  private cancelPendingTimers(): void {
+    if (this.rafId !== null && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(this.rafId);
+      this.rafId = null;
+    }
+    if (this.bgTimerId !== null) {
+      clearTimeout(this.bgTimerId);
+      this.bgTimerId = null;
+    }
+  }
+
+  /** Determines the active throttling tier for a given `threadId`. */
+  getVisibilityTier(threadId: string): StreamVisibilityTier {
+    if (this.getVisibilityState() === "hidden") {
+      return "hidden";
+    }
+    if (this.activeThreadId === null || this.activeThreadId === threadId) {
+      return "foreground-active";
+    }
+    return "foreground-background";
+  }
+
+  setActiveThread(threadId: string | null): void {
+    if (this.activeThreadId === threadId) return;
+    this.activeThreadId = threadId;
+    if (threadId && this.getVisibilityState() !== "hidden") {
+      const entry = this.turns.get(threadId);
+      if (entry?.dirty) {
+        this.commitEntry(entry);
+      }
+    }
+  }
+
+  getActiveThread(): string | null {
+    return this.activeThreadId;
+  }
+
+  beginTurn(threadId: string, messageId: string, runId?: string): void {
+    const now = this.nowFn();
+    const snapshot: StreamingTurnSnapshot = {
+      threadId,
+      messageId,
+      runId,
+      content: "",
+      reasoning: "",
+      status: "streaming",
+      deltaCount: 0,
+      flushCount: 0,
+      updatedAt: now,
+    };
+    this.turns.set(threadId, {
+      threadId,
+      messageId,
+      runId,
+      content: "",
+      reasoning: "",
+      status: "streaming",
+      deltaCount: 0,
+      flushCount: 0,
+      updatedAt: now,
+      dirty: false,
+      snapshot,
+    });
+    this.notifyGlobal();
+    this.notifyThread(threadId);
+  }
+
+  pushDelta(threadId: string, delta: string, channel: "content" | "reasoning" = "content"): void {
+    if (!delta) return;
+    let entry = this.turns.get(threadId);
+    if (!entry) {
+      this.beginTurn(threadId, `stream-${threadId}`);
+      entry = this.turns.get(threadId)!;
+    }
+    if (channel === "reasoning") {
+      entry.reasoning += delta;
+    } else {
+      entry.content += delta;
+    }
+    entry.deltaCount += 1;
+    entry.updatedAt = this.nowFn();
+    entry.dirty = true;
+
+    const tier = this.getVisibilityTier(threadId);
+    if (tier === "hidden") {
+      // Pure memory accumulation; 0 DOM flushes while tab is hidden.
+      return;
+    }
+    if (tier === "foreground-active") {
+      this.scheduleForegroundFlush();
+    } else {
+      this.scheduleBackgroundFlush();
+    }
+  }
+
+  completeTurn(threadId: string, status: "done" | "error" = "done"): void {
+    const entry = this.turns.get(threadId);
+    if (!entry) return;
+    entry.status = status;
+    entry.updatedAt = this.nowFn();
+    entry.dirty = true;
+    if (this.getVisibilityState() === "hidden") {
+      return;
+    }
+    this.commitEntry(entry);
+  }
+
+  clearTurn(threadId: string): void {
+    if (!this.turns.delete(threadId)) return;
+    this.notifyThread(threadId);
+    this.notifyGlobal();
+  }
+
+  /** Returns the latest committed snapshot for `threadId` (stable reference between flushes). */
+  getSnapshot(threadId: string): StreamingTurnSnapshot | null {
+    return this.turns.get(threadId)?.snapshot ?? null;
+  }
+
+  /** Returns live in-memory buffer length even when tab is hidden / throttled. */
+  getBufferedContent(threadId: string): string {
+    return this.turns.get(threadId)?.content ?? "";
+  }
+
+  /** Number of threads currently in `"streaming"` status (for Sidebar Working counter). */
+  getActiveStreamCount(): number {
+    let count = 0;
+    for (const entry of this.turns.values()) {
+      if (entry.status === "streaming") count += 1;
+    }
+    return count;
+  }
+
+  /** Forces an immediate visibility re-check (useful in deterministic tests). */
+  syncVisibility(): void {
+    this.handleVisibilityChange();
+  }
+
+  flushAllDirty(): void {
+    this.cancelPendingTimers();
+    if (this.getVisibilityState() === "hidden") return;
+    for (const entry of this.turns.values()) {
+      if (entry.dirty) {
+        this.commitEntry(entry);
+      }
+    }
+  }
+
+  subscribe(threadId: string, listener: () => void): () => void {
+    let set = this.threadListeners.get(threadId);
+    if (!set) {
+      set = new Set();
+      this.threadListeners.set(threadId, set);
+    }
+    set.add(listener);
+    this.bindVisibility();
+    return () => {
+      set?.delete(listener);
+      if (set && set.size === 0) {
+        this.threadListeners.delete(threadId);
+      }
+      this.unbindVisibilityIfIdle();
+    };
+  }
+
+  subscribeGlobal(listener: () => void): () => void {
+    this.globalListeners.add(listener);
+    this.bindVisibility();
+    return () => {
+      this.globalListeners.delete(listener);
+      this.unbindVisibilityIfIdle();
+    };
+  }
+
+  dispose(): void {
+    this.cancelPendingTimers();
+    this.turns.clear();
+    this.threadListeners.clear();
+    this.globalListeners.clear();
+    this.unbindVisibilityIfIdle();
+  }
+
+  private scheduleForegroundFlush(): void {
+    if (this.rafId !== null) return;
+    if (typeof requestAnimationFrame === "function") {
+      this.rafId = requestAnimationFrame(() => {
+        this.rafId = null;
+        if (this.getVisibilityState() === "hidden") return;
+        for (const entry of this.turns.values()) {
+          if (entry.dirty && this.getVisibilityTier(entry.threadId) === "foreground-active") {
+            this.commitEntry(entry);
+          }
+        }
+      });
+      return;
+    }
+    // Fallback when RAF is unavailable (e.g. non-DOM worker)
+    for (const entry of this.turns.values()) {
+      if (entry.dirty && this.getVisibilityTier(entry.threadId) === "foreground-active") {
+        this.commitEntry(entry);
+      }
+    }
+  }
+
+  private scheduleBackgroundFlush(): void {
+    if (this.bgTimerId !== null) return;
+    this.bgTimerId = setTimeout(() => {
+      this.bgTimerId = null;
+      if (this.getVisibilityState() === "hidden") return;
+      for (const entry of this.turns.values()) {
+        if (entry.dirty && this.getVisibilityTier(entry.threadId) === "foreground-background") {
+          this.commitEntry(entry);
+        }
+      }
+    }, this.backgroundThrottleMs);
+  }
+
+  private commitEntry(entry: InternalTurnEntry): void {
+    entry.dirty = false;
+    entry.flushCount += 1;
+    entry.snapshot = {
+      threadId: entry.threadId,
+      messageId: entry.messageId,
+      runId: entry.runId,
+      content: entry.content,
+      reasoning: entry.reasoning,
+      status: entry.status,
+      deltaCount: entry.deltaCount,
+      flushCount: entry.flushCount,
+      updatedAt: entry.updatedAt,
+    };
+    this.notifyThread(entry.threadId);
+    this.notifyGlobal();
+  }
+
+  private notifyThread(threadId: string): void {
+    const set = this.threadListeners.get(threadId);
+    if (!set) return;
+    for (const listener of set) {
+      listener();
+    }
+  }
+
+  private notifyGlobal(): void {
+    for (const listener of this.globalListeners) {
+      listener();
+    }
+  }
+}
+
+/** React hook subscribing to a single thread's isolated streaming turn without re-rendering history. */
+export function useStreamingTurnSnapshot(
+  store: StreamingTurnStore,
+  threadId: string,
+): StreamingTurnSnapshot | null {
+  return React.useSyncExternalStore(
+    React.useCallback((cb) => store.subscribe(threadId, cb), [store, threadId]),
+    () => store.getSnapshot(threadId),
+    () => store.getSnapshot(threadId),
+  );
 }
 
 /* --- Zero-Flicker Streaming State Machine (`useAiStream`) --- */
@@ -233,7 +609,7 @@ export interface UseAiStreamReturn extends ToneAiStreamState {
 
 /**
  * Zero-flicker streaming state machine hook with RAF-coalesced delta flushing,
- * abort lifecycle, reasoning channel, and real-time throughput estimation.
+ * offscreen `document.visibilityState` pause/resume, abort lifecycle, and reasoning channel.
  */
 export function useAiStream(options: UseAiStreamOptions = {}): UseAiStreamReturn {
   const { initialContent = "", flushIntervalMs, onChunk, onComplete, onError } = options;
@@ -247,6 +623,7 @@ export function useAiStream(options: UseAiStreamOptions = {}): UseAiStreamReturn
 
   const contentRef = React.useRef<string>(initialContent);
   const reasoningRef = React.useRef<string>("");
+  const dirtyRef = React.useRef<boolean>(false);
   const startedAtRef = React.useRef<number>(0);
   const frameRef = React.useRef<number | null>(null);
   const timerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -268,6 +645,7 @@ export function useAiStream(options: UseAiStreamOptions = {}): UseAiStreamReturn
 
   const flushNow = React.useCallback(() => {
     cancelScheduledFlush();
+    dirtyRef.current = false;
     const nextContent = contentRef.current;
     const nextReasoning = reasoningRef.current;
     setContent(nextContent);
@@ -281,6 +659,12 @@ export function useAiStream(options: UseAiStreamOptions = {}): UseAiStreamReturn
   }, [cancelScheduledFlush]);
 
   const scheduleFlush = React.useCallback(() => {
+    dirtyRef.current = true;
+    // Pause DOM flushes when tab is hidden; resume immediately on visibilitychange -> visible.
+    if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+      cancelScheduledFlush();
+      return;
+    }
     if (flushIntervalMs !== undefined && flushIntervalMs > 0) {
       if (timerRef.current !== null) return;
       timerRef.current = setTimeout(flushNow, flushIntervalMs);
@@ -292,7 +676,22 @@ export function useAiStream(options: UseAiStreamOptions = {}): UseAiStreamReturn
       return;
     }
     flushNow();
-  }, [flushIntervalMs, flushNow]);
+  }, [flushIntervalMs, flushNow, cancelScheduledFlush]);
+
+  React.useEffect(() => {
+    if (typeof document === "undefined") return;
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "hidden") {
+        cancelScheduledFlush();
+      } else if (dirtyRef.current) {
+        flushNow();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [cancelScheduledFlush, flushNow]);
 
   React.useEffect(() => {
     return () => {
@@ -309,6 +708,7 @@ export function useAiStream(options: UseAiStreamOptions = {}): UseAiStreamReturn
       abortRef.current = ctrl;
       contentRef.current = seed;
       reasoningRef.current = "";
+      dirtyRef.current = false;
       startedAtRef.current = Date.now();
       setContent(seed);
       setReasoning("");
@@ -368,6 +768,7 @@ export function useAiStream(options: UseAiStreamOptions = {}): UseAiStreamReturn
     abortRef.current?.abort();
     contentRef.current = "";
     reasoningRef.current = "";
+    dirtyRef.current = false;
     startedAtRef.current = 0;
     setContent("");
     setReasoning("");
@@ -420,6 +821,7 @@ export type ToneAiChatStatus = "ready" | "submitted" | "streaming" | "error";
 
 export interface UseToneAiChatOptions<UI_MESSAGE extends ToneAiSdkUIMessage = ToneAiSdkUIMessage> {
   initialMessages?: ReadonlyArray<UI_MESSAGE>;
+  threadId?: string;
   onSend?: (
     text: string,
     helpers: {
@@ -431,12 +833,14 @@ export interface UseToneAiChatOptions<UI_MESSAGE extends ToneAiSdkUIMessage = To
 }
 
 /**
- * Lightweight zero-dependency Tone UI chat hook that mirrors Tone UI's `useToneAiChat`
- * contract (`toneMessages`, `isStreaming`, `status`, `sendMessage`, `stop`).
+ * Lightweight zero-dependency Tone UI chat hook that isolates active streaming deltas
+ * in `StreamingTurnStore` so historical message array references remain completely frozen
+ * during token streaming, committing to `messages` only on turn completion/stop.
  */
 export function useToneAiChat<UI_MESSAGE extends ToneAiSdkUIMessage = ToneAiSdkUIMessage>(
   options: UseToneAiChatOptions<UI_MESSAGE> = {},
 ) {
+  const threadId = options.threadId ?? "default-thread";
   const [messages, setMessages] = React.useState<UI_MESSAGE[]>(() => [
     ...(options.initialMessages ?? []),
   ]);
@@ -446,91 +850,107 @@ export function useToneAiChat<UI_MESSAGE extends ToneAiSdkUIMessage = ToneAiSdkU
   const onSendRef = React.useRef(options.onSend);
   onSendRef.current = options.onSend;
 
+  const streamingStoreRef = React.useRef<StreamingTurnStore | null>(null);
+  if (!streamingStoreRef.current) {
+    streamingStoreRef.current = new StreamingTurnStore();
+  }
+  const streamingStore = streamingStoreRef.current;
+  const activeStream = useStreamingTurnSnapshot(streamingStore, threadId);
+
   const toneMessages = React.useMemo(() => fromAiSdkMessages(messages), [messages]);
 
   const stop = React.useCallback(() => {
     abortRef.current?.abort();
+    streamingStore.completeTurn(threadId, "done");
     setStatus("ready");
-  }, []);
+  }, [streamingStore, threadId]);
 
   const reset = React.useCallback(() => {
     abortRef.current?.abort();
+    streamingStore.clearTurn(threadId);
     setMessages([]);
     setError(null);
     setStatus("ready");
-  }, []);
+  }, [streamingStore, threadId]);
 
-  const sendMessage = React.useCallback(async (text: string) => {
-    const trimmed = text.trim();
-    if (!trimmed) return;
-    abortRef.current?.abort();
-    const ctrl = new AbortController();
-    abortRef.current = ctrl;
+  const sendMessage = React.useCallback(
+    async (text: string) => {
+      const trimmed = text.trim();
+      if (!trimmed) return;
+      abortRef.current?.abort();
+      const ctrl = new AbortController();
+      abortRef.current = ctrl;
 
-    const userId = `u-${Date.now()}`;
-    const assistantId = `a-${Date.now() + 1}`;
+      const userId = `u-${Date.now()}`;
+      const assistantId = `a-${Date.now() + 1}`;
 
-    const userMsg = {
-      id: userId,
-      role: "user",
-      parts: [{ type: "text", text: trimmed }],
-    } as unknown as UI_MESSAGE;
+      const userMsg = {
+        id: userId,
+        role: "user",
+        parts: [{ type: "text", text: trimmed }],
+      } as unknown as UI_MESSAGE;
 
-    const assistantMsg = {
-      id: assistantId,
-      role: "assistant",
-      parts: [{ type: "text", text: "" }],
-    } as unknown as UI_MESSAGE;
+      setError(null);
+      setStatus("submitted");
+      setMessages((prev) => [...prev, userMsg]);
+      streamingStore.beginTurn(threadId, assistantId);
 
-    setError(null);
-    setStatus("submitted");
-    setMessages((prev) => [...prev, userMsg, assistantMsg]);
+      const appendPart = (partType: "text" | "reasoning", delta: string) => {
+        if (!delta || ctrl.signal.aborted) return;
+        setStatus("streaming");
+        streamingStore.pushDelta(
+          threadId,
+          delta,
+          partType === "reasoning" ? "reasoning" : "content",
+        );
+      };
 
-    const appendPart = (partType: "text" | "reasoning", delta: string) => {
-      if (!delta || ctrl.signal.aborted) return;
-      setStatus("streaming");
-      setMessages((prev) =>
-        prev.map((m) => {
-          if (m.id !== assistantId) return m;
-          const parts = [...(m.parts ?? [])];
-          const existingIdx = parts.findIndex((p) => p.type === partType);
-          if (existingIdx >= 0) {
-            const cur = parts[existingIdx]!;
-            parts[existingIdx] = { ...cur, text: `${cur.text ?? ""}${delta}` };
-          } else {
-            parts.push({ type: partType, text: delta });
-          }
-          return { ...m, parts };
-        }),
-      );
-    };
-
-    try {
-      await onSendRef.current?.(trimmed, {
-        signal: ctrl.signal,
-        appendDelta: (delta) => appendPart("text", delta),
-        appendReasoning: (delta) => appendPart("reasoning", delta),
-      });
-      if (!ctrl.signal.aborted) {
-        setStatus("ready");
+      try {
+        await onSendRef.current?.(trimmed, {
+          signal: ctrl.signal,
+          appendDelta: (delta) => appendPart("text", delta),
+          appendReasoning: (delta) => appendPart("reasoning", delta),
+        });
+        if (!ctrl.signal.aborted) {
+          streamingStore.completeTurn(threadId, "done");
+          const finalSnap = streamingStore.getSnapshot(threadId);
+          const finalContent = finalSnap?.content ?? streamingStore.getBufferedContent(threadId);
+          const finalReasoning = finalSnap?.reasoning ?? "";
+          const parts: ToneAiSdkMessagePart[] = [];
+          if (finalReasoning) parts.push({ type: "reasoning", text: finalReasoning });
+          parts.push({ type: "text", text: finalContent });
+          const assistantMsg = {
+            id: assistantId,
+            role: "assistant",
+            parts,
+          } as unknown as UI_MESSAGE;
+          setMessages((prev) => [...prev, assistantMsg]);
+          streamingStore.clearTurn(threadId);
+          setStatus("ready");
+        }
+      } catch (err) {
+        if (!ctrl.signal.aborted) {
+          streamingStore.completeTurn(threadId, "error");
+          setError(err instanceof Error ? err : new Error(String(err)));
+          setStatus("error");
+        }
       }
-    } catch (err) {
-      if (!ctrl.signal.aborted) {
-        setError(err instanceof Error ? err : new Error(String(err)));
-        setStatus("error");
-      }
-    }
-  }, []);
+    },
+    [streamingStore, threadId],
+  );
 
   React.useEffect(() => {
     return () => {
       abortRef.current?.abort();
+      streamingStore.dispose();
     };
-  }, []);
+  }, [streamingStore]);
 
   return {
     messages,
     toneMessages,
+    activeStream,
+    streamingStore,
     status,
     error,
     isStreaming: status === "streaming" || status === "submitted",
