@@ -73,7 +73,7 @@
 **FDBase** is an open-source, self-hosted **Modular AI-Native Digital Base** built for both **individuals** and **enterprises** ([ADR-0014](docs/adr/ADR-0014-dual-mode-modular-ai-base.md)). Instead of shipping a rigid monolith or forcing separate editions for personal vs. team use, FDBase locks **1 ultra-thin, unbypassable security microkernel** onto **1 static Go 1.26+ binary (512 MB RAM) + 1 standard PostgreSQL 17 + 1 standard S3 object store (or zero-overhead `local` POSIX storage)** — with zero Neo4j, zero Spark/Kafka, and zero vendor lock-in:
 
 - **One Binary, Dual Modes Out of the Box (Zero-Migration In-Place Upgrade)**: Pick **Personal Mode (`opc`)** on day one for a quiet, distraction-free solo workspace with single-owner confirmed self-approval and zero enterprise clutter, or **Enterprise Mode (`enterprise`)** for multi-member RBAC/OIDC, Space ACL, mandatory dual-person HITL sign-off, and full governance. Upgrade a personal workspace to Enterprise **in place with zero downtime and zero data migration**.
-- **4 Declarative Presets & Free Hot-Swapping (Never `DROP TABLE`)**: Assemble your workspace in one click from 4 official presets (`personal-ai-starter`, `personal-workspace`, `enterprise-collab-suite`, `enterprise-ontology-fde`), then hot-toggle any of the **12 built-in core L3 modules** or install/remove external plugins (`fdbase/workspace-suite` 4 office sidecars, `fdbase/plugins`, `fdbase/templates`) at runtime without restarts. Disabling a module or uninstalling a plugin **never executes `DROP TABLE` or `DROP SCHEMA`** — re-enabling restores your data intact.
+- **4 Declarative Presets & Free Hot-Swapping (Never `DROP TABLE`)**: Assemble your workspace in one click from 4 official presets (`personal-ai-starter`, `personal-workspace`, `enterprise-collab-suite`, `enterprise-ontology-fde`), then hot-toggle any of the **12 built-in core L3 modules** or install/remove external plugins & templates from `fdbase/plugins` (53 plugins incl. 4 `workspace-*` sidecars, plus zero-code `templates/` & `themes/`) at runtime without restarts. Disabling a module or uninstalling a plugin **never executes `DROP TABLE` or `DROP SCHEMA`** — re-enabling restores your data intact.
 - **Unbypassable L1 Zero-Trust Security Microkernel + Dedicated `fdbase-plugin-supervisor`**: Auth/RBAC/OIDC (`Principal.Attrs`), Space ACL, `0600 .master.key` Vault, dual-UID isolation (`10001` control plane / `10002` isolated `fdbase-agent-supervisor` & dedicated `fdbase-plugin-supervisor`), `netsec` SSRF egress firewall, LLM Gateway (`RunToken` + `local_only` + budgets), persistent HITL Approval Gate (CLI exit code `10`), immutable Audit Ledger, and Ed25519 signed updates stay permanently locked in Layer 1.
 - **Enterprise Flagship Pillars — Open Enterprise Ontology, Kinetic Actions & Turnkey `.fdbpkg` Fit-Out**: When you scale from personal productivity to mission-critical enterprise AI, FDBase unlocks **Palantir Foundry-grade Enterprise Ontology**, **Kinetic `ActionType` + L1 HITL writeback**, **Enterprise Data Connectors**, **OSP/PSP dynamic security**, **Ontology-as-MCP & Typed OSDK**, **`fdbase eval`**, and **zero-fork Ed25519-signed `.fdbpkg` industry fit-outs** protected by an immutable **L5 Tenant Overlay**.
 
@@ -81,7 +81,7 @@
 
 ## Dual-Mode Assembly & 4 Official Presets (`ADR-0014`)
 
-FDBase keeps the 4 extension species strictly orthogonal ([ADR-0005](docs/adr/ADR-0005-four-species-extensibility-and-repo-topology.md)): **Code Plugins**, **Business Templates**, **Themes**, and **Headless APIs**. Presets in `fdbase/registry` are pure signed declarative manifests applied in Kahn topological order — and every module or plugin stays independently toggleable afterward.
+FDBase keeps the 4 extension species strictly orthogonal ([ADR-0005](docs/adr/ADR-0005-four-species-extensibility-and-repo-topology.md)): **Code Plugins**, **Business Templates**, **Themes**, and **Headless APIs**. Presets in `fdbase/plugins` (`registry/presets/`) are pure signed declarative manifests applied in Kahn topological order — and every module or plugin stays independently toggleable afterward.
 
 | Preset ID | Mode | Target Scenario | Pre-Assembled Modules, Plugins & Templates |
 | :--- | :--- | :--- | :--- |
@@ -185,7 +185,7 @@ See the full **[Top-Level System Architecture (`docs/ARCHITECTURE.md`)](docs/ARC
 flowchart TB
     subgraph L4["Layer 4 · Declarative Presets, External Workspace Suite & FDE Fit-Outs (.fdbpkg + L5 Tenant Overlay)"]
         direction LR
-        Workspace["External Workspace Suite (fdbase/workspace-suite · 4 Sidecars)<br/>Hub Chat · Calendar · AI Meetings · Projects · IM Channels · Desktop / Native iOS &amp; Android"]
+        Workspace["External Workspace Suite (fdbase/plugins · 4 workspace-* Sidecars)<br/>Hub Chat · Calendar · AI Meetings · Projects · IM Channels · Desktop / Native iOS &amp; Android"]
         FitOuts["Declarative Presets &amp; FDE Industry Fit-Outs (.fdbpkg)<br/>4 Official Presets · ontology.yaml · evals/*.yaml · L1 Tone IR Workshop · app_&lt;slug&gt; Sidecars"]
     end
 
@@ -248,7 +248,7 @@ flowchart TB
 </table>
 
 <details>
-  <summary><strong>Preview External Workspace Suite Plugins (<code>fdbase/workspace-suite</code>) &amp; Mobile PWA</strong></summary>
+  <summary><strong>Preview External Workspace Suite Plugins (<code>fdbase/plugins</code>) &amp; Mobile PWA</strong></summary>
   <br />
   <table>
     <tr>
@@ -365,13 +365,10 @@ FDBase never locks you into Docker and **never embeds PostgreSQL inside Electron
 | Repository | Role & Highlights |
 | :--- | :--- |
 | **`fdbase/fdbase`** *(this repo)* | Core server, L1/L2 protocols, 12 built-in core L3 modules, single lazy-loaded Web Studio (12 active UI slots), `fdbase-plugin-supervisor`, `server/pkg/extsdk`, TS/Python Wire SDKs, mobile contract SSOT (`docs/contracts/mobile/`) & `fdbase-conformance` |
-| [`fdbase/workspace-suite`](https://github.com/fdbase/workspace-suite) | 4 external office collaboration sidecars (`workspace-hub-chat`, `workspace-calendar`, `workspace-meetings`, `workspace-projects`) with `ext/wire` v2, `app_<slug>` schemas & mobile L1 fallbacks |
 | [`fdbase/desktop`](https://github.com/fdbase/desktop) | Cross-platform Electron thin shell (`< 3,000 LOC`, personal local bootstrap + mDNS) + native Rust `edge/` daemon |
 | [`fdbase/ios`](https://github.com/fdbase/ios) | Pure-native iOS (Swift 6 + SwiftUI) client with native 14-block / 9-chart L1 Tone IR & GRDB offline cache |
 | [`fdbase/android`](https://github.com/fdbase/android) | Pure-native Android (Kotlin 2 + Jetpack Compose) client with native 14-block / 9-chart L1 Tone IR & Room offline cache |
-| [`fdbase/plugins`](https://github.com/fdbase/plugins) | Official cloud code plugins: 7 IM channels (`channel-bundle`), 3 KB connectors (Feishu / Notion / Confluence), office tools, ERP sync & PM plugins |
-| [`fdbase/templates`](https://github.com/fdbase/templates) | Gold zero-code business templates & pure-JSON OKLCH Tone UI v1.3 themes |
-| [`fdbase/registry`](https://github.com/fdbase/registry) | Ed25519-signed catalog & 4 declarative `presets/` publishing `https://fdbase.com/registry/index.json` (+ `.sig`), private mirror & air-gap support |
+| [`fdbase/plugins`](https://github.com/fdbase/plugins) | Unified pure Apache-2.0 official ecosystem: 53 plugins (incl. 4 `workspace-*` sidecars, 10 IM channels, KB/cloud/PM connectors, Office suite, ERP sync, local ASR & Tier D runtimes), `officekit/` (`fdb.docir/v2` + OOXML), zero-code `templates/` & `themes/`, and Ed25519-signed `registry/` (`https://fdbase.com/registry/index.json`) |
 | [`fdbase/site`](https://github.com/fdbase/site) | Official website (`https://fdbase.com`) & Cloudflare R2 edge gateway (`fdbase.com/releases/*` & `fdbase.com/registry/*`) |
 
 ---
