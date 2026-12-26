@@ -104,6 +104,7 @@ func WithStaleRunTimeout(d time.Duration) ServiceOption {
 
 type activeHeadlessRun struct {
 	runID        string
+	parentRunID  string
 	orgID        string
 	spaceID      string
 	convID       string
@@ -136,9 +137,10 @@ type Service struct {
 	staleRunTimeout      time.Duration
 	ringRetainAfterClose time.Duration
 
-	mu           sync.Mutex
-	activeRuns   map[string]*activeHeadlessRun
-	rings        map[string]*RunEventRing
+	mu                sync.Mutex
+	activeRuns        map[string]*activeHeadlessRun
+	subagentsByParent map[string]map[string]*activeHeadlessRun
+	rings             map[string]*RunEventRing
 	subs         []drivers.Subscription
 	reaperCancel context.CancelFunc
 	reaperDone   chan struct{}
@@ -164,6 +166,7 @@ func NewService(store RunStore, admission *memory.Admission, runner Runner, opts
 		staleRunTimeout:      DefaultStaleRunTimeout,
 		ringRetainAfterClose: DefaultRingRetainAfterClose,
 		activeRuns:           make(map[string]*activeHeadlessRun),
+		subagentsByParent:    make(map[string]map[string]*activeHeadlessRun),
 		rings:                make(map[string]*RunEventRing),
 	}
 	for _, opt := range opts {
@@ -754,6 +757,7 @@ func (s *Service) CancelRun(ctx context.Context, runID, reason string) (AgentRun
 	if active != nil {
 		active.aborted.Store(true)
 		active.cancel()
+		s.cancelChildRuns(ctx, runID, reason)
 		waitTimer := time.NewTimer(s.killSwitchWait)
 		select {
 		case <-active.done:
@@ -761,6 +765,8 @@ func (s *Service) CancelRun(ctx context.Context, runID, reason string) (AgentRun
 		case <-ctx.Done():
 		}
 		waitTimer.Stop()
+	} else {
+		s.cancelChildRuns(ctx, runID, reason)
 	}
 
 	if !IsTerminalRunStatus(existing.Status) {
@@ -1064,6 +1070,7 @@ func (s *Service) executeRun(runCtx context.Context, active *activeHeadlessRun, 
 
 		s.mu.Lock()
 		delete(s.activeRuns, active.runID)
+		s.unregisterChildRunLocked(active)
 		retain := s.ringRetainAfterClose
 		ringRef := active.ring
 		runID := active.runID
@@ -1169,13 +1176,21 @@ func (s *Service) executeRun(runCtx context.Context, active *activeHeadlessRun, 
 		}()
 	}
 
+	if strings.TrimSpace(req.Run.ParentRunID) == "" && SubagentManagerFromContext(runCtx) == nil {
+		runCtx = WithSubagentManager(runCtx, NewSubagentManager(s, active, req))
+	}
+
 	var streamedText strings.Builder
+	subEventHook := subagentEventHookFromContext(runCtx)
 	emit := func(ev RunEvent) {
 		if ev.Type == RunEventTextDelta && ev.Delta != "" {
 			streamedText.WriteString(ev.Delta)
 		}
 		if active.ring != nil {
 			active.ring.PublishRunEvent(ev)
+		}
+		if subEventHook != nil {
+			subEventHook(ev)
 		}
 	}
 

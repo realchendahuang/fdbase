@@ -7137,6 +7137,9 @@
           "auth_token": {
             "type": "string"
           },
+          "auth_type": {
+            "type": "string"
+          },
           "enabled": {
             "type": "boolean"
           },
@@ -7156,6 +7159,10 @@
           },
           "space_id": {
             "type": "string"
+          },
+          "startup_timeout_sec": {
+            "format": "int64",
+            "type": "integer"
           },
           "transport": {
             "type": "string"
@@ -18212,6 +18219,128 @@
         ],
         "type": "object"
       },
+      "MCPOAuthCallbackResult": {
+        "additionalProperties": false,
+        "properties": {
+          "$schema": {
+            "description": "A URL to the JSON Schema for this object.",
+            "examples": [
+              "https://example.com/schemas/MCPOAuthCallbackResult.json"
+            ],
+            "format": "uri",
+            "readOnly": true,
+            "type": "string"
+          },
+          "connected": {
+            "type": "boolean"
+          },
+          "expires_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "probe_result": {
+            "$ref": "#/components/schemas/MCPProbeResult"
+          },
+          "server_id": {
+            "type": "string"
+          },
+          "slug": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "server_id",
+          "slug",
+          "connected"
+        ],
+        "type": "object"
+      },
+      "MCPOAuthRevokeResult": {
+        "additionalProperties": false,
+        "properties": {
+          "$schema": {
+            "description": "A URL to the JSON Schema for this object.",
+            "examples": [
+              "https://example.com/schemas/MCPOAuthRevokeResult.json"
+            ],
+            "format": "uri",
+            "readOnly": true,
+            "type": "string"
+          },
+          "remote_revoked": {
+            "type": "boolean"
+          },
+          "revoked": {
+            "type": "boolean"
+          },
+          "server_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "server_id",
+          "revoked",
+          "remote_revoked"
+        ],
+        "type": "object"
+      },
+      "MCPOAuthStartInputBody": {
+        "additionalProperties": false,
+        "properties": {
+          "$schema": {
+            "description": "A URL to the JSON Schema for this object.",
+            "examples": [
+              "https://example.com/schemas/MCPOAuthStartInputBody.json"
+            ],
+            "format": "uri",
+            "readOnly": true,
+            "type": "string"
+          },
+          "redirect_uri": {
+            "type": "string"
+          },
+          "scopes": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "MCPOAuthStartResult": {
+        "additionalProperties": false,
+        "properties": {
+          "$schema": {
+            "description": "A URL to the JSON Schema for this object.",
+            "examples": [
+              "https://example.com/schemas/MCPOAuthStartResult.json"
+            ],
+            "format": "uri",
+            "readOnly": true,
+            "type": "string"
+          },
+          "authorization_url": {
+            "type": "string"
+          },
+          "expires_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "authorization_url",
+          "state",
+          "expires_at"
+        ],
+        "type": "object"
+      },
       "MCPProbeResult": {
         "additionalProperties": false,
         "properties": {
@@ -18228,6 +18357,12 @@
             "format": "date-time",
             "type": "string"
           },
+          "cursor_loop_detected": {
+            "type": "boolean"
+          },
+          "fallback_transport": {
+            "type": "string"
+          },
           "latency_ms": {
             "format": "int64",
             "type": "integer"
@@ -18235,8 +18370,15 @@
           "message": {
             "type": "string"
           },
+          "oauth_required": {
+            "type": "boolean"
+          },
           "ok": {
             "type": "boolean"
+          },
+          "pages_fetched": {
+            "format": "int64",
+            "type": "integer"
           },
           "protocol_version": {
             "type": "string"
@@ -18264,6 +18406,9 @@
           },
           "transport": {
             "type": "string"
+          },
+          "truncated": {
+            "type": "boolean"
           }
         },
         "required": [
@@ -18311,6 +18456,9 @@
             "readOnly": true,
             "type": "string"
           },
+          "auth_type": {
+            "type": "string"
+          },
           "created_at": {
             "format": "date-time",
             "type": "string"
@@ -18333,6 +18481,9 @@
           "name": {
             "type": "string"
           },
+          "oauth_connected": {
+            "type": "boolean"
+          },
           "org_id": {
             "type": "string"
           },
@@ -18341,6 +18492,10 @@
           },
           "space_id": {
             "type": "string"
+          },
+          "startup_timeout_sec": {
+            "format": "int64",
+            "type": "integer"
           },
           "transport": {
             "type": "string"
@@ -18402,7 +18557,11 @@
           },
           "name": {
             "type": "string"
-          }
+          },
+          "normalized_name": {
+            "type": "string"
+          },
+          "output_schema": {}
         },
         "required": [
           "name"
@@ -31307,6 +31466,9 @@
           "auth_token": {
             "type": "string"
           },
+          "auth_type": {
+            "type": "string"
+          },
           "enabled": {
             "type": "boolean"
           },
@@ -31318,6 +31480,10 @@
           },
           "name": {
             "type": "string"
+          },
+          "startup_timeout_sec": {
+            "format": "int64",
+            "type": "integer"
           },
           "transport": {
             "type": "string"
@@ -43613,6 +43779,57 @@
         ]
       }
     },
+    "/api/v1/mcp/oauth/callback": {
+      "get": {
+        "operationId": "mcp-oauth-callback",
+        "parameters": [
+          {
+            "explode": false,
+            "in": "query",
+            "name": "code",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "explode": false,
+            "in": "query",
+            "name": "state",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MCPOAuthCallbackResult"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "Complete OAuth 2.1 PKCE callback, store Vault RowAAD tokens, and probe MCP tools",
+        "tags": [
+          "DevStudio"
+        ]
+      }
+    },
     "/api/v1/ontology/batch-query": {
       "post": {
         "operationId": "batch-query-ontology-objects",
@@ -51187,6 +51404,114 @@
         "summary": "Parse an OpenAPI 3.x YAML/JSON specification and preview mountable declarative HTTP tool operations",
         "tags": [
           "Workflows"
+        ]
+      }
+    },
+    "/api/v1/spaces/{space_slug}/mcp-servers/{server_id}/oauth/revoke": {
+      "post": {
+        "operationId": "revoke-space-mcp-oauth",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "space_slug",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "server_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MCPOAuthRevokeResult"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "Revoke and clear OAuth 2.1 credentials for an external MCP server",
+        "tags": [
+          "DevStudio"
+        ]
+      }
+    },
+    "/api/v1/spaces/{space_slug}/mcp-servers/{server_id}/oauth/start": {
+      "post": {
+        "operationId": "start-space-mcp-oauth",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "space_slug",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "server_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MCPOAuthStartInputBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MCPOAuthStartResult"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "Start OAuth 2.1 S256 PKCE authorization flow for an external MCP server",
+        "tags": [
+          "DevStudio"
         ]
       }
     },

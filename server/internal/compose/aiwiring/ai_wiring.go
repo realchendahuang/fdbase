@@ -22,6 +22,7 @@ import (
 	"github.com/fdbase/fdbase/server/internal/modules/refinery"
 	"github.com/fdbase/fdbase/server/internal/modules/tables"
 	"github.com/fdbase/fdbase/server/internal/platform/drivers"
+	"github.com/fdbase/fdbase/server/internal/platform/memory"
 	"github.com/fdbase/fdbase/server/internal/runtime/agent"
 	"github.com/fdbase/fdbase/server/pkg/extsdk"
 )
@@ -40,6 +41,7 @@ type Deps struct {
 	PublicChannelAttrsResolver compose.PublicChannelAttrsResolver
 
 	DataDir        string
+	Admission      *memory.Admission
 	GatewayStore   *gateway.Store
 	GatewayClient  *gateway.Client
 	ConvStore      contracts.ConversationContextStore
@@ -211,7 +213,7 @@ func BuildToolRegistry(deps *Deps) *compose.CompositeToolRegistry {
 		return normalizeVFSFileCitationURI(ctx, deps.KBVFS, rawURI, anchorMeta)
 	}
 
-	reg.Register(&toolproviders.KBProvider{
+	kbProvider := &toolproviders.KBProvider{
 		Search: deps.KBSearch,
 		VFS:    deps.KBVFS,
 		GetEmbedder: func() contracts.QueryEmbedder {
@@ -223,10 +225,19 @@ func BuildToolRegistry(deps *Deps) *compose.CompositeToolRegistry {
 		},
 		ResolveSpaceSlug: resolveSpaceSlug,
 		NormalizeURI:     normalizeURI,
-	})
+	}
+	reg.Register(kbProvider)
 	reg.Register(&toolproviders.TablesProvider{
 		Store:            deps.TablesStore,
 		ResolveSpaceSlug: resolveSpaceSlug,
+	})
+	reg.Register(&toolproviders.PTCAnalysisProvider{
+		Admission:                  deps.Admission,
+		ResolveOntology:            deps.ResolveOntology,
+		TablesStore:                deps.TablesStore,
+		KBProvider:                 kbProvider,
+		PublicChannelAttrsResolver: deps.PublicChannelAttrsResolver,
+		ResolveSpaceSlug:           resolveSpaceSlug,
 	})
 	reg.Register(&toolproviders.ApprovalsProvider{
 		Service:          deps.ApprovalsSvc,

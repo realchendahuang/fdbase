@@ -135,17 +135,43 @@ func (r *GatewayRunner) Run(ctx context.Context, req RunRequest, emit func(RunEv
 	}
 
 	// Step 1: Assemble prompt context (history, project context pack, active skills, workspace summary).
+	// Blind-review subagents (isolated_context=true) skip all parent history and dynamic memory.
 	var pctx PromptContext
-	if r.cfg.Context != nil {
+	if r.cfg.Context != nil && !IsolatedContextFromContext(ctx) {
 		if built, err := r.cfg.Context.BuildContext(ctx, req); err == nil {
 			pctx = built
 		}
 	}
 
 	// Step 2: Gather available tools and apply mode/profile allow/deny guardrails.
-	var toolDefs []ToolDef
+	subMgr := SubagentManagerFromContext(ctx)
+	isSubagentRun := strings.TrimSpace(req.Run.ParentRunID) != ""
+	var rawDefs []ToolDef
 	if r.cfg.Tools != nil {
-		toolDefs = filterToolsForRun(r.cfg.Tools.ListTools(ctx, req), req.Mode, req.AgentPolicy)
+		rawDefs = append(rawDefs, r.cfg.Tools.ListTools(ctx, req)...)
+	}
+	if !isSubagentRun && subMgr != nil && IsSubagentEnabled() {
+		existing := make(map[string]struct{}, len(rawDefs))
+		for _, td := range rawDefs {
+			existing[td.Name] = struct{}{}
+		}
+		for _, td := range SubagentToolDefs() {
+			if _, ok := existing[td.Name]; !ok {
+				rawDefs = append(rawDefs, td)
+			}
+		}
+	}
+	toolDefs := filterToolsForRun(rawDefs, req.Mode, req.AgentPolicy)
+	if isSubagentRun {
+		// Depth <= 1 invariant: permanently strip spawn_subagent / wait_subagent inside any subagent.
+		stripped := toolDefs[:0]
+		for _, td := range toolDefs {
+			if td.Name == SpawnSubagentToolName || td.Name == WaitSubagentToolName {
+				continue
+			}
+			stripped = append(stripped, td)
+		}
+		toolDefs = stripped
 	}
 	allowedToolSet := make(map[string]struct{}, len(toolDefs))
 	for _, td := range toolDefs {
@@ -290,7 +316,7 @@ func (r *GatewayRunner) Run(ctx context.Context, req RunRequest, emit func(RunEv
 			finalText.WriteString(content)
 		}
 
-		if len(resp.ToolCalls) == 0 || r.cfg.Tools == nil || turn == maxTurns {
+		if len(resp.ToolCalls) == 0 || (r.cfg.Tools == nil && subMgr == nil && !isSubagentRun) || turn == maxTurns {
 			break
 		}
 
@@ -499,8 +525,13 @@ func (r *GatewayRunner) Run(ctx context.Context, req RunRequest, emit func(RunEv
 				tErr error
 			)
 
-			// Defense-in-depth: block tools excluded by read-only plan mode or AgentPolicy.
-			if _, allowed := allowedToolSet[tc.Function.Name]; !allowed {
+			// Defense-in-depth: block tools excluded by read-only plan mode, AgentPolicy, or subagent depth <= 1.
+			if isSubagentRun && (tc.Function.Name == SpawnSubagentToolName || tc.Function.Name == WaitSubagentToolName) {
+				tRes = ToolResult{
+					IsError: true,
+					Content: ErrSubagentDepthExceeded.Error(),
+				}
+			} else if _, allowed := allowedToolSet[tc.Function.Name]; !allowed {
 				tRes = ToolResult{
 					IsError: true,
 					Content: fmt.Sprintf("Tool %q is blocked by current mode (%s) or agent tool policy. Proceed using only allowed read-only tools.", tc.Function.Name, req.Mode),
@@ -565,7 +596,13 @@ func (r *GatewayRunner) Run(ctx context.Context, req RunRequest, emit func(RunEv
 					toolCancel()
 				}
 			} else {
-				toolCtx, toolCancel := context.WithTimeout(ctx, r.cfg.ToolTimeout)
+				toolTimeout := r.cfg.ToolTimeout
+				if tc.Function.Name == SpawnSubagentToolName || tc.Function.Name == WaitSubagentToolName {
+					if maxSubTimeout := time.Duration(maxWaitSubagentTimeoutSec+10) * time.Second; toolTimeout < maxSubTimeout {
+						toolTimeout = maxSubTimeout
+					}
+				}
+				toolCtx, toolCancel := context.WithTimeout(ctx, toolTimeout)
 				tRes, tErr = r.safeExecuteTool(toolCtx, ToolInvocation{
 					OrgID:                  req.OrgID,
 					SpaceID:                req.SpaceID,
@@ -644,6 +681,14 @@ func (r *GatewayRunner) safeExecuteTool(ctx context.Context, inv ToolInvocation)
 			err = fmt.Errorf("tool %s panic: %v", inv.ToolName, rec)
 		}
 	}()
+	if inv.ToolName == SpawnSubagentToolName || inv.ToolName == WaitSubagentToolName {
+		if mgr := SubagentManagerFromContext(ctx); mgr != nil {
+			return mgr.ExecuteTool(ctx, inv)
+		}
+	}
+	if r.cfg.Tools == nil {
+		return ToolResult{IsError: true, Content: fmt.Sprintf("tool %q unavailable", inv.ToolName)}, nil
+	}
 	return r.cfg.Tools.ExecuteTool(ctx, inv)
 }
 

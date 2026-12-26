@@ -2,6 +2,7 @@ package devstudio
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strings"
 	"time"
@@ -186,16 +187,49 @@ type ListMCPServersOutput struct {
 
 type CreateMCPServerBodyInput struct {
 	Body struct {
-		SpaceID     string         `json:"space_id,omitempty"`
-		Slug        string         `json:"slug" minLength:"1"`
-		Name        string         `json:"name,omitempty"`
-		Transport   string         `json:"transport,omitempty"`
-		EndpointURL string         `json:"endpoint_url" minLength:"1"`
-		AuthConfig  map[string]any `json:"auth_config,omitempty"`
-		AuthToken   string         `json:"auth_token,omitempty"`
-		Exposure    string         `json:"exposure,omitempty"`
-		Enabled     *bool          `json:"enabled,omitempty"`
+		SpaceID           string         `json:"space_id,omitempty"`
+		Slug              string         `json:"slug" minLength:"1"`
+		Name              string         `json:"name,omitempty"`
+		Transport         string         `json:"transport,omitempty"`
+		EndpointURL       string         `json:"endpoint_url" minLength:"1"`
+		AuthType          string         `json:"auth_type,omitempty"`
+		StartupTimeoutSec int            `json:"startup_timeout_sec,omitempty"`
+		AuthConfig        map[string]any `json:"auth_config,omitempty"`
+		AuthToken         string         `json:"auth_token,omitempty"`
+		Exposure          string         `json:"exposure,omitempty"`
+		Enabled           *bool          `json:"enabled,omitempty"`
 	}
+}
+
+type MCPOAuthStartInput struct {
+	SpaceSlug string `path:"space_slug"`
+	ServerID  string `path:"server_id"`
+	Body      struct {
+		RedirectURI string   `json:"redirect_uri,omitempty"`
+		Scopes      []string `json:"scopes,omitempty"`
+	}
+}
+
+type MCPOAuthStartOutput struct {
+	Body moddevstudio.MCPOAuthStartResult
+}
+
+type MCPOAuthCallbackInput struct {
+	Code  string `query:"code" required:"true"`
+	State string `query:"state" required:"true"`
+}
+
+type MCPOAuthCallbackOutput struct {
+	Body moddevstudio.MCPOAuthCallbackResult
+}
+
+type MCPOAuthRevokeInput struct {
+	SpaceSlug string `path:"space_slug"`
+	ServerID  string `path:"server_id"`
+}
+
+type MCPOAuthRevokeOutput struct {
+	Body moddevstudio.MCPOAuthRevokeResult
 }
 
 type MCPServerOutput struct {
@@ -659,15 +693,17 @@ func (h *Handler) RegisterHuma(api huma.API) {
 			authCfg = map[string]any{"token": strings.TrimSpace(in.Body.AuthToken)}
 		}
 		srv, err := h.DevStudio.RegisterMCPServer(ctx, moddevstudio.RegisterMCPServerInput{
-			OrgID:       httpx.CurrentOrgID(ctx),
-			SpaceID:     in.Body.SpaceID,
-			Slug:        in.Body.Slug,
-			Name:        in.Body.Name,
-			Transport:   in.Body.Transport,
-			EndpointURL: in.Body.EndpointURL,
-			AuthConfig:  authCfg,
-			Exposure:    in.Body.Exposure,
-			Enabled:     in.Body.Enabled,
+			OrgID:             httpx.CurrentOrgID(ctx),
+			SpaceID:           in.Body.SpaceID,
+			Slug:              in.Body.Slug,
+			Name:              in.Body.Name,
+			Transport:         in.Body.Transport,
+			EndpointURL:       in.Body.EndpointURL,
+			AuthType:          in.Body.AuthType,
+			StartupTimeoutSec: in.Body.StartupTimeoutSec,
+			AuthConfig:        authCfg,
+			Exposure:          in.Body.Exposure,
+			Enabled:           in.Body.Enabled,
 		})
 		if err != nil {
 			return nil, httpx.MapErr(err)
@@ -766,6 +802,88 @@ func (h *Handler) RegisterHuma(api huma.API) {
 		out.Body.RawResult = res.RawResult
 		out.Body.LatencyMS = time.Since(start).Milliseconds()
 		return out, nil
+	})
+
+	huma.Register(api, huma.Operation{
+		OperationID: "start-space-mcp-oauth",
+		Method:      http.MethodPost,
+		Path:        "/api/v1/spaces/{space_slug}/mcp-servers/{server_id}/oauth/start",
+		Summary:     "Start OAuth 2.1 S256 PKCE authorization flow for an external MCP server",
+		Tags:        []string{"DevStudio"},
+	}, func(ctx context.Context, in *MCPOAuthStartInput) (*MCPOAuthStartOutput, error) {
+		if h.DevStudio == nil {
+			return nil, httpx.NewCodedError(http.StatusServiceUnavailable, "SERVICE_UNAVAILABLE", "dev-studio module unavailable")
+		}
+		p, err := httpx.RequireAdminOrOwner(ctx, h.Auth)
+		if err != nil {
+			return nil, err
+		}
+		spaceID, err := httpx.ResolveSpaceID(ctx, h.Store, "", in.SpaceSlug)
+		if err != nil {
+			return nil, err
+		}
+		res, err := h.DevStudio.StartMCPOAuth(ctx, moddevstudio.MCPOAuthStartInput{
+			OrgID:           p.Org.ID,
+			SpaceID:         spaceID,
+			ServerID:        in.ServerID,
+			InitiatorUserID: p.User.ID,
+			RedirectURI:     in.Body.RedirectURI,
+			Scopes:          in.Body.Scopes,
+		})
+		if err != nil {
+			return nil, mapMCPOAuthErr(err)
+		}
+		return &MCPOAuthStartOutput{Body: *res}, nil
+	})
+
+	huma.Register(api, huma.Operation{
+		OperationID: "mcp-oauth-callback",
+		Method:      http.MethodGet,
+		Path:        "/api/v1/mcp/oauth/callback",
+		Summary:     "Complete OAuth 2.1 PKCE callback, store Vault RowAAD tokens, and probe MCP tools",
+		Tags:        []string{"DevStudio"},
+	}, func(ctx context.Context, in *MCPOAuthCallbackInput) (*MCPOAuthCallbackOutput, error) {
+		if h.DevStudio == nil {
+			return nil, httpx.NewCodedError(http.StatusServiceUnavailable, "SERVICE_UNAVAILABLE", "dev-studio module unavailable")
+		}
+		p, ok := auth.PrincipalFromContext(ctx)
+		if !ok || strings.TrimSpace(p.User.ID) == "" || strings.TrimSpace(p.Org.ID) == "" {
+			return nil, httpx.NewCodedError(http.StatusUnauthorized, "UNAUTHORIZED", "authenticated user session required for MCP OAuth callback")
+		}
+		res, err := h.DevStudio.CompleteMCPOAuthCallback(ctx, moddevstudio.MCPOAuthCallbackInput{
+			CallerOrgID:  p.Org.ID,
+			CallerUserID: p.User.ID,
+			Code:         in.Code,
+			State:        in.State,
+		})
+		if err != nil {
+			return nil, mapMCPOAuthErr(err)
+		}
+		return &MCPOAuthCallbackOutput{Body: *res}, nil
+	})
+
+	huma.Register(api, huma.Operation{
+		OperationID: "revoke-space-mcp-oauth",
+		Method:      http.MethodPost,
+		Path:        "/api/v1/spaces/{space_slug}/mcp-servers/{server_id}/oauth/revoke",
+		Summary:     "Revoke and clear OAuth 2.1 credentials for an external MCP server",
+		Tags:        []string{"DevStudio"},
+	}, func(ctx context.Context, in *MCPOAuthRevokeInput) (*MCPOAuthRevokeOutput, error) {
+		if h.DevStudio == nil {
+			return nil, httpx.NewCodedError(http.StatusServiceUnavailable, "SERVICE_UNAVAILABLE", "dev-studio module unavailable")
+		}
+		p, err := httpx.RequireAdminOrOwner(ctx, h.Auth)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := httpx.ResolveSpaceID(ctx, h.Store, "", in.SpaceSlug); err != nil {
+			return nil, err
+		}
+		res, err := h.DevStudio.RevokeMCPOAuth(ctx, p.Org.ID, in.ServerID)
+		if err != nil {
+			return nil, mapMCPOAuthErr(err)
+		}
+		return &MCPOAuthRevokeOutput{Body: *res}, nil
 	})
 
 	// --- Developer Portal: Outbound Webhook Endpoints, Delivery Audit & One-Click Replay ---
@@ -951,4 +1069,17 @@ func (h *Handler) RegisterHuma(api huma.API) {
 		}
 		return &WebhookDeliveryOutput{Body: *del}, nil
 	})
+}
+
+func mapMCPOAuthErr(err error) error {
+	switch {
+	case errors.Is(err, moddevstudio.ErrMCPOAuthInvalidState):
+		return httpx.NewCodedError(http.StatusBadRequest, "INVALID_OAUTH_STATE", err.Error())
+	case errors.Is(err, moddevstudio.ErrMCPOAuthForbidden):
+		return httpx.NewCodedError(http.StatusForbidden, "OAUTH_FORBIDDEN", err.Error())
+	case errors.Is(err, moddevstudio.ErrMCPOAuthRequired):
+		return httpx.NewCodedError(http.StatusUnauthorized, "OAUTH_REQUIRED", err.Error())
+	default:
+		return httpx.MapErr(err)
+	}
 }

@@ -21,15 +21,17 @@ import (
 
 // RegisterMCPServerInput defines parameters for registering an external MCP server.
 type RegisterMCPServerInput struct {
-	OrgID       string         `json:"org_id"`
-	SpaceID     string         `json:"space_id,omitempty"`
-	Slug        string         `json:"slug"`
-	Name        string         `json:"name,omitempty"`
-	Transport   string         `json:"transport,omitempty"` // streamable_http | stdio
-	EndpointURL string         `json:"endpoint_url"`
-	AuthConfig  map[string]any `json:"auth_config,omitempty"`
-	Exposure    string         `json:"exposure,omitempty"` // deferred | eager
-	Enabled     *bool          `json:"enabled,omitempty"`
+	OrgID             string         `json:"org_id"`
+	SpaceID           string         `json:"space_id,omitempty"`
+	Slug              string         `json:"slug"`
+	Name              string         `json:"name,omitempty"`
+	Transport         string         `json:"transport,omitempty"` // streamable_http | sse | stdio
+	EndpointURL       string         `json:"endpoint_url"`
+	AuthType          string         `json:"auth_type,omitempty"`           // none | bearer | header | oauth2_pkce
+	StartupTimeoutSec int            `json:"startup_timeout_sec,omitempty"` // 1..300s (default 30s)
+	AuthConfig        map[string]any `json:"auth_config,omitempty"`
+	Exposure          string         `json:"exposure,omitempty"` // deferred | eager
+	Enabled           *bool          `json:"enabled,omitempty"`
 }
 
 // ListMCPServersFilter filters registered MCP servers.
@@ -44,20 +46,23 @@ type ListMCPServersFilter struct {
 // UpdateMCPServerInput defines mutable fields for updating a registered MCP server.
 // Accepts `auth_token` as a convenience alias merged into `AuthConfig["token"]` for POST/PATCH symmetry.
 type UpdateMCPServerInput struct {
-	Name        *string        `json:"name,omitempty"`
-	Transport   *string        `json:"transport,omitempty"`
-	EndpointURL *string        `json:"endpoint_url,omitempty"`
-	AuthConfig  map[string]any `json:"auth_config,omitempty"`
-	AuthToken   *string        `json:"auth_token,omitempty"`
-	Exposure    *string        `json:"exposure,omitempty"`
-	Enabled     *bool          `json:"enabled,omitempty"`
+	Name              *string        `json:"name,omitempty"`
+	Transport         *string        `json:"transport,omitempty"`
+	EndpointURL       *string        `json:"endpoint_url,omitempty"`
+	AuthType          *string        `json:"auth_type,omitempty"`
+	StartupTimeoutSec *int           `json:"startup_timeout_sec,omitempty"`
+	AuthConfig        map[string]any `json:"auth_config,omitempty"`
+	AuthToken         *string        `json:"auth_token,omitempty"`
+	Exposure          *string        `json:"exposure,omitempty"`
+	Enabled           *bool          `json:"enabled,omitempty"`
 }
 
 // MCPToolCallResult holds the normalized output returned by an external MCP server's `tools/call`.
 type MCPToolCallResult struct {
-	Content   string         `json:"content"`
-	IsError   bool           `json:"is_error,omitempty"`
-	RawResult map[string]any `json:"raw_result,omitempty"`
+	Content           string         `json:"content"`
+	StructuredContent any            `json:"structured_content,omitempty"`
+	IsError           bool           `json:"is_error,omitempty"`
+	RawResult         map[string]any `json:"raw_result,omitempty"`
 }
 
 const mcpToolsCacheTTL = 60 * time.Second
@@ -127,12 +132,27 @@ func (s *Service) RegisterMCPServer(ctx context.Context, in RegisterMCPServerInp
 	}
 
 	serverID := uuid.NewString()
+	authMap := make(map[string]any, len(in.AuthConfig)+2)
+	for k, v := range in.AuthConfig {
+		authMap[k] = v
+	}
+	if at := strings.ToLower(strings.TrimSpace(in.AuthType)); at != "" && at != MCPAuthTypeNone {
+		switch at {
+		case MCPAuthTypeBearer, MCPAuthTypeHeader, MCPAuthTypeOAuth2PKCE:
+			authMap["auth_type"] = at
+		default:
+			return nil, fmt.Errorf("%w: unsupported MCP auth_type %q", ErrInvalidInput, in.AuthType)
+		}
+	}
+	if in.StartupTimeoutSec > 0 {
+		authMap["startup_timeout_sec"] = clampMCPTimeoutSec(in.StartupTimeoutSec, DefaultMCPStartupTimeoutSec)
+	}
 	var authConfigEnc string
-	if len(in.AuthConfig) > 0 {
+	if len(authMap) > 0 {
 		if s.vault == nil {
 			return nil, ErrVaultRequired
 		}
-		rawAuth, err := json.Marshal(in.AuthConfig)
+		rawAuth, err := json.Marshal(authMap)
 		if err != nil {
 			return nil, fmt.Errorf("%w: marshal auth_config: %v", ErrInvalidInput, err)
 		}
@@ -152,7 +172,7 @@ func (s *Service) RegisterMCPServer(ctx context.Context, in RegisterMCPServerInp
 			transport, endpoint_url, auth_config_enc, exposure, enabled, created_at, updated_at
 	`, serverID, orgID, spaceArg, slug, name, transport, endpointURL, authConfigEnc, exposure, enabled)
 
-	srv, err := scanMCPServer(row)
+	srv, err := s.scanMCPServerRow(row)
 	if err != nil {
 		return nil, mapPGError(err, "mcp_server")
 	}
@@ -202,7 +222,7 @@ func (s *Service) ListMCPServers(ctx context.Context, filter ListMCPServersFilte
 
 	out := make([]MCPServer, 0)
 	for rows.Next() {
-		srv, err := scanMCPServer(rows)
+		srv, err := s.scanMCPServerRow(rows)
 		if err != nil {
 			return nil, fmt.Errorf("devstudio: scan mcp_server: %w", err)
 		}
@@ -279,14 +299,14 @@ func (s *Service) UpdateMCPServer(ctx context.Context, orgID, serverID string, i
 	}
 
 	authConfigEnc := curAuthEnc
-	if in.AuthConfig != nil || in.AuthToken != nil {
+	if in.AuthConfig != nil || in.AuthToken != nil || in.AuthType != nil || in.StartupTimeoutSec != nil {
 		mergedAuth := make(map[string]any)
 		if in.AuthConfig != nil {
 			for k, v := range in.AuthConfig {
 				mergedAuth[k] = v
 			}
 		} else if curAuthEnc != "" && s.vault != nil {
-			// Preserve existing auth_config keys when only patching auth_token.
+			// Preserve existing auth_config keys when patching auth_token/auth_type/timeout.
 			if plain, decErr := s.vault.DecryptSecret(curAuthEnc, crypto.RowAAD("mcp_servers", serverID, "auth_config_enc")); decErr == nil {
 				_ = json.Unmarshal(plain, &mergedAuth)
 			}
@@ -297,6 +317,24 @@ func (s *Service) UpdateMCPServer(ctx context.Context, orgID, serverID string, i
 				mergedAuth["token"] = tok
 			} else {
 				delete(mergedAuth, "token")
+			}
+		}
+		if in.AuthType != nil {
+			at := strings.ToLower(strings.TrimSpace(*in.AuthType))
+			switch at {
+			case "", MCPAuthTypeNone:
+				delete(mergedAuth, "auth_type")
+			case MCPAuthTypeBearer, MCPAuthTypeHeader, MCPAuthTypeOAuth2PKCE:
+				mergedAuth["auth_type"] = at
+			default:
+				return nil, fmt.Errorf("%w: unsupported MCP auth_type %q", ErrInvalidInput, *in.AuthType)
+			}
+		}
+		if in.StartupTimeoutSec != nil {
+			if *in.StartupTimeoutSec <= 0 {
+				delete(mergedAuth, "startup_timeout_sec")
+			} else {
+				mergedAuth["startup_timeout_sec"] = clampMCPTimeoutSec(*in.StartupTimeoutSec, DefaultMCPStartupTimeoutSec)
 			}
 		}
 
@@ -317,7 +355,7 @@ func (s *Service) UpdateMCPServer(ctx context.Context, orgID, serverID string, i
 		}
 	}
 
-	srv, err := scanMCPServer(s.pool.QueryRow(ctx, `
+	srv, err := s.scanMCPServerRow(s.pool.QueryRow(ctx, `
 		UPDATE mcp_servers
 		SET name = $3,
 		    transport = $4,
@@ -469,25 +507,16 @@ func (s *Service) CallMCPTool(ctx context.Context, orgID, serverID, toolName str
 		return nil, fmt.Errorf("mcp %s: %w", srv.Slug, err)
 	}
 
-	authHeaders := s.decryptMCPAuthHeaders(srv.ID, authEnc)
-	callCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
-	client := netsec.NewSafeHTTPClient(policy, 15*time.Second)
-
-	initPayload := map[string]any{
-		"jsonrpc": "2.0",
-		"id":      1,
-		"method":  "initialize",
-		"params": map[string]any{
-			"protocolVersion": "2024-11-05",
-			"capabilities":    map[string]any{},
-			"clientInfo": map[string]any{
-				"name":    "fdbase",
-				"version": "1.0.0",
-			},
-		},
+	authHeaders, timeoutSec, err := s.resolveMCPAuthHeaders(ctx, srv, authEnc)
+	if err != nil {
+		return nil, err
 	}
-	_, sessionID, err := callMCPJSONRPC(callCtx, client, srv.EndpointURL, authHeaders, "", initPayload)
+	callDur := time.Duration(clampMCPTimeoutSec(timeoutSec, DefaultMCPStartupTimeoutSec)) * time.Second
+	callCtx, cancel := context.WithTimeout(ctx, callDur)
+	defer cancel()
+	client := netsec.NewSafeHTTPClient(policy, callDur)
+
+	neg, err := mcpNegotiateInitialize(callCtx, client, policy, srv.EndpointURL, authHeaders, false)
 	if err != nil {
 		return nil, fmt.Errorf("mcp %s initialize: %w", srv.Slug, err)
 	}
@@ -504,34 +533,17 @@ func (s *Service) CallMCPTool(ctx context.Context, orgID, serverID, toolName str
 			"arguments": arguments,
 		},
 	}
-	rawRes, _, err := callMCPJSONRPC(callCtx, client, srv.EndpointURL, authHeaders, sessionID, callPayload)
+	rawRes, _, err := callMCPJSONRPC(callCtx, client, neg.PostURL, authHeaders, neg.SessionID, callPayload)
 	if err != nil {
 		return nil, fmt.Errorf("mcp %s tools/call(%s): %w", srv.Slug, toolName, err)
 	}
 
-	isErr, _ := rawRes["isError"].(bool)
-	var textParts []string
-	if blocks, ok := rawRes["content"].([]any); ok {
-		for _, blk := range blocks {
-			bm, ok := blk.(map[string]any)
-			if !ok {
-				continue
-			}
-			if txt, ok := bm["text"].(string); ok && strings.TrimSpace(txt) != "" {
-				textParts = append(textParts, txt)
-			}
-		}
-	}
-	content := strings.Join(textParts, "\n")
-	if strings.TrimSpace(content) == "" {
-		if encoded, mErr := json.Marshal(rawRes); mErr == nil {
-			content = string(encoded)
-		}
-	}
+	content, structured, isErr := extractMCPToolCallOutput(rawRes)
 	return &MCPToolCallResult{
-		Content:   content,
-		IsError:   isErr,
-		RawResult: rawRes,
+		Content:           content,
+		StructuredContent: structured,
+		IsError:           isErr,
+		RawResult:         rawRes,
 	}, nil
 }
 
@@ -583,37 +595,38 @@ func (s *Service) ProbeMCPServer(ctx context.Context, orgID, serverID string) (*
 		return nil, fmt.Errorf("mcp %s: %w", srv.Slug, err)
 	}
 
-	authHeaders := s.decryptMCPAuthHeaders(srv.ID, authEnc)
-
-	probeCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
-	defer cancel()
-	client := netsec.NewSafeHTTPClient(policy, 8*time.Second)
-
-	// 1. JSON-RPC initialize
-	initPayload := map[string]any{
-		"jsonrpc": "2.0",
-		"id":      1,
-		"method":  "initialize",
-		"params": map[string]any{
-			"protocolVersion": "2024-11-05",
-			"capabilities":    map[string]any{},
-			"clientInfo": map[string]any{
-				"name":    "fdbase",
-				"version": "1.0.0",
-			},
-		},
+	authHeaders, timeoutSec, authErr := s.resolveMCPAuthHeaders(ctx, srv, authEnc)
+	if authErr != nil {
+		result.OK = false
+		result.OAuthRequired = true
+		result.Message = authErr.Error()
+		result.LatencyMS = time.Since(started).Milliseconds()
+		return result, nil
 	}
-	initRes, sessionID, err := callMCPJSONRPC(probeCtx, client, srv.EndpointURL, authHeaders, "", initPayload)
+
+	connTimeout := time.Duration(clampMCPTimeoutSec(timeoutSec, DefaultMCPStartupTimeoutSec)) * time.Second
+	totalBudgetSec := DefaultMCPListTotalBudgetSec
+	if timeoutSec > totalBudgetSec {
+		totalBudgetSec = clampMCPTimeoutSec(timeoutSec, DefaultMCPListTotalBudgetSec)
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, time.Duration(totalBudgetSec)*time.Second)
+	defer cancel()
+	client := netsec.NewSafeHTTPClient(policy, connTimeout)
+
+	// 1. 4-revision JSON-RPC initialize with automatic Streamable HTTP -> Legacy SSE fallback.
+	neg, err := mcpNegotiateInitialize(probeCtx, client, policy, srv.EndpointURL, authHeaders, false)
 	if err != nil {
 		result.OK = false
+		if strings.Contains(err.Error(), ErrMCPOAuthRequired.Error()) {
+			result.OAuthRequired = true
+		}
 		result.Message = fmt.Sprintf("initialize failed: %v", err)
 		result.LatencyMS = time.Since(started).Milliseconds()
 		return result, nil
 	}
-	if pv, ok := initRes["protocolVersion"].(string); ok {
-		result.ProtocolVersion = pv
-	}
-	if si, ok := initRes["serverInfo"].(map[string]any); ok {
+	result.ProtocolVersion = neg.ProtocolVersion
+	result.FallbackTransport = neg.FallbackTransport
+	if si, ok := neg.InitResult["serverInfo"].(map[string]any); ok {
 		if sn, ok := si["name"].(string); ok {
 			result.ServerName = sn
 		}
@@ -622,14 +635,8 @@ func (s *Service) ProbeMCPServer(ctx context.Context, orgID, serverID string) (*
 		}
 	}
 
-	// 2. JSON-RPC tools/list
-	toolsPayload := map[string]any{
-		"jsonrpc": "2.0",
-		"id":      2,
-		"method":  "tools/list",
-		"params":  map[string]any{},
-	}
-	toolsRes, _, err := callMCPJSONRPC(probeCtx, client, srv.EndpointURL, authHeaders, sessionID, toolsPayload)
+	// 2. Bounded paginated JSON-RPC tools/list (up to 1,000 pages / 2,000 tools with loop detection).
+	pageRes, err := mcpListToolsPaginated(probeCtx, client, neg.PostURL, authHeaders, neg.SessionID, srv.Slug)
 	if err != nil {
 		result.OK = true // initialize succeeded even if tools/list unsupported or empty
 		result.Message = fmt.Sprintf("initialized (%s); tools/list warning: %v", result.ServerName, err)
@@ -637,29 +644,18 @@ func (s *Service) ProbeMCPServer(ctx context.Context, orgID, serverID string) (*
 		return result, nil
 	}
 
-	if rawTools, ok := toolsRes["tools"].([]any); ok {
-		for _, item := range rawTools {
-			tm, ok := item.(map[string]any)
-			if !ok {
-				continue
-			}
-			ts := MCPToolSummary{
-				Name: strings.TrimSpace(fmt.Sprint(tm["name"])),
-			}
-			if d, ok := tm["description"].(string); ok {
-				ts.Description = d
-			}
-			if schema, ok := tm["inputSchema"].(map[string]any); ok {
-				ts.InputSchema = schema
-			}
-			if ts.Name != "" {
-				result.Tools = append(result.Tools, ts)
-			}
-		}
-	}
-
+	result.Tools = pageRes.Tools
+	result.PagesFetched = pageRes.PagesFetched
+	result.Truncated = pageRes.Truncated
+	result.CursorLoopDetected = pageRes.CursorLoopDetected
 	result.OK = true
-	result.Message = fmt.Sprintf("connected; discovered %d tool(s)", len(result.Tools))
+	if pageRes.CursorLoopDetected {
+		result.Message = fmt.Sprintf("connected; discovered %d tool(s) across %d page(s) (stopped: cyclic nextCursor detected)", len(result.Tools), pageRes.PagesFetched)
+	} else if pageRes.Truncated {
+		result.Message = fmt.Sprintf("connected; discovered %d tool(s) across %d page(s) (capped)", len(result.Tools), pageRes.PagesFetched)
+	} else {
+		result.Message = fmt.Sprintf("connected; discovered %d tool(s) across %d page(s)", len(result.Tools), pageRes.PagesFetched)
+	}
 	result.LatencyMS = time.Since(started).Milliseconds()
 	mcpToolsCache.Store(srv.ID, mcpToolsCacheEntry{
 		tools:     append([]MCPToolSummary(nil), result.Tools...),
@@ -713,7 +709,7 @@ func callMCPJSONRPC(
 		if len(snippet) > 200 {
 			snippet = snippet[:200]
 		}
-		return nil, respSession, fmt.Errorf("HTTP %d: %s", resp.StatusCode, snippet)
+		return nil, respSession, &mcpHTTPError{StatusCode: resp.StatusCode, Body: snippet}
 	}
 
 	jsonPayload := extractJSONFromMCPReply(resp.Header.Get("Content-Type"), rawBody)
@@ -758,6 +754,22 @@ func extractJSONFromMCPReply(contentType string, raw []byte) []byte {
 		}
 	}
 	return trimmed
+}
+
+func (s *Service) scanMCPServerRow(r rowScanner) (*MCPServer, error) {
+	var (
+		srv     MCPServer
+		authEnc string
+	)
+	if err := r.Scan(
+		&srv.ID, &srv.OrgID, &srv.SpaceID, &srv.Slug, &srv.Name,
+		&srv.Transport, &srv.EndpointURL, &authEnc, &srv.Exposure, &srv.Enabled, &srv.CreatedAt, &srv.UpdatedAt,
+	); err != nil {
+		return nil, err
+	}
+	srv.HasAuthConfig = authEnc != ""
+	s.populateMCPServerAuthMeta(&srv, authEnc)
+	return &srv, nil
 }
 
 func scanMCPServer(r rowScanner) (*MCPServer, error) {

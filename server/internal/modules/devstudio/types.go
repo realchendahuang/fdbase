@@ -1,6 +1,7 @@
 package devstudio
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"regexp"
@@ -35,11 +36,17 @@ const (
 	DevWorkStatusPublished     = "published"
 	DevWorkStatusArchived      = "archived"
 
-	// MCP transport & exposure policies.
+	// MCP transport, auth & exposure policies.
 	MCPTransportStreamableHTTP = "streamable_http"
+	MCPTransportSSE            = "sse"
 	MCPTransportStdio          = "stdio"
 	MCPExposureDeferred        = "deferred"
 	MCPExposureEager           = "eager"
+
+	MCPAuthTypeNone       = "none"
+	MCPAuthTypeBearer     = "bearer"
+	MCPAuthTypeHeader     = "header"
+	MCPAuthTypeOAuth2PKCE = "oauth2_pkce"
 
 	// DefaultAppPGConnLimit and DefaultAppPGStmtTimeoutSec are safe defaults for isolated PG roles.
 	DefaultAppPGConnLimit      = 10
@@ -56,8 +63,11 @@ var (
 	ErrInvalidToneBlocks = errors.New("devstudio: invalid Tone Blocks IR")
 	ErrReleaseExists     = errors.New("devstudio: release version already exists and is immutable")
 	ErrReleaseNotFound   = errors.New("devstudio: release version not found")
-	ErrMaliciousSkill    = errors.New("devstudio: skill failed static security scan")
-	ErrPermissionDenied  = errors.New("devstudio: permission denied")
+	ErrMaliciousSkill       = errors.New("devstudio: skill failed static security scan")
+	ErrPermissionDenied     = errors.New("devstudio: permission denied")
+	ErrMCPOAuthRequired     = errors.New("devstudio: mcp server requires OAuth 2.1 authorization")
+	ErrMCPOAuthInvalidState = errors.New("devstudio: invalid or expired mcp oauth state")
+	ErrMCPOAuthForbidden    = errors.New("devstudio: mcp oauth callback caller does not match initiator")
 )
 
 // MaliciousSkillError wraps ErrMaliciousSkill with the detailed static scan report.
@@ -144,40 +154,50 @@ type Skill struct {
 
 // MCPServer represents a registered external MCP server in `mcp_servers`.
 type MCPServer struct {
-	ID            string    `json:"id"`
-	OrgID         string    `json:"org_id"`
-	SpaceID       string    `json:"space_id,omitempty"`
-	Slug          string    `json:"slug"`
-	Name          string    `json:"name"`
-	Transport     string    `json:"transport"`
-	EndpointURL   string    `json:"endpoint_url"`
-	HasAuthConfig bool      `json:"has_auth_config"`
-	Exposure      string    `json:"exposure"`
-	Enabled       bool      `json:"enabled"`
-	CreatedAt     time.Time `json:"created_at"`
-	UpdatedAt     time.Time `json:"updated_at"`
+	ID                string    `json:"id"`
+	OrgID             string    `json:"org_id"`
+	SpaceID           string    `json:"space_id,omitempty"`
+	Slug              string    `json:"slug"`
+	Name              string    `json:"name"`
+	Transport         string    `json:"transport"`
+	EndpointURL       string    `json:"endpoint_url"`
+	HasAuthConfig     bool      `json:"has_auth_config"`
+	AuthType          string    `json:"auth_type,omitempty"`
+	StartupTimeoutSec int       `json:"startup_timeout_sec,omitempty"`
+	OAuthConnected    bool      `json:"oauth_connected,omitempty"`
+	Exposure          string    `json:"exposure"`
+	Enabled           bool      `json:"enabled"`
+	CreatedAt         time.Time `json:"created_at"`
+	UpdatedAt         time.Time `json:"updated_at"`
 }
 
 // MCPToolSummary describes a single tool discovered from an MCP server via JSON-RPC `tools/list`.
 type MCPToolSummary struct {
-	Name        string         `json:"name"`
-	Description string         `json:"description,omitempty"`
-	InputSchema map[string]any `json:"input_schema,omitempty"`
+	Name           string          `json:"name"`
+	NormalizedName string          `json:"normalized_name,omitempty"`
+	Description    string          `json:"description,omitempty"`
+	InputSchema    map[string]any  `json:"input_schema,omitempty"`
+	OutputSchema   json.RawMessage `json:"output_schema,omitempty"`
 }
 
 // MCPProbeResult carries the live JSON-RPC `initialize` + `tools/list` probe outcome for an MCP server.
 type MCPProbeResult struct {
-	ServerID        string           `json:"server_id"`
-	Slug            string           `json:"slug"`
-	Transport       string           `json:"transport"`
-	OK              bool             `json:"ok"`
-	ProtocolVersion string           `json:"protocol_version,omitempty"`
-	ServerName      string           `json:"server_name,omitempty"`
-	ServerVersion   string           `json:"server_version,omitempty"`
-	Tools           []MCPToolSummary `json:"tools"`
-	LatencyMS       int64            `json:"latency_ms"`
-	Message         string           `json:"message,omitempty"`
-	CheckedAt       time.Time        `json:"checked_at"`
+	ServerID           string           `json:"server_id"`
+	Slug               string           `json:"slug"`
+	Transport          string           `json:"transport"`
+	FallbackTransport  string           `json:"fallback_transport,omitempty"`
+	OK                 bool             `json:"ok"`
+	OAuthRequired      bool             `json:"oauth_required,omitempty"`
+	ProtocolVersion    string           `json:"protocol_version,omitempty"`
+	ServerName         string           `json:"server_name,omitempty"`
+	ServerVersion      string           `json:"server_version,omitempty"`
+	Tools              []MCPToolSummary `json:"tools"`
+	PagesFetched       int              `json:"pages_fetched,omitempty"`
+	Truncated          bool             `json:"truncated,omitempty"`
+	CursorLoopDetected bool             `json:"cursor_loop_detected,omitempty"`
+	LatencyMS          int64            `json:"latency_ms"`
+	Message            string           `json:"message,omitempty"`
+	CheckedAt          time.Time        `json:"checked_at"`
 }
 
 // IsValidAppKind checks whether kind is a supported apps.kind value.
