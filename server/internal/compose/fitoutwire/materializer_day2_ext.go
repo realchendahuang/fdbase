@@ -890,6 +890,10 @@ func (m *Materializer) InspectDrift(
 					Detail:      "VFS asset customized in L5",
 				})
 			}
+		case fitout.AssetKindChannel, fitout.AssetKindKBDoc, fitout.AssetKindResidentAgent:
+			if item := m.inspectDeclarativeEntryDrift(ctx, req, defaultSpace, entry, resolution); item != nil {
+				drifts = append(drifts, *item)
+			}
 		}
 	}
 	return drifts, secrets, nil
@@ -1050,6 +1054,10 @@ func (m *Materializer) DeactivateBundleAssets(
 			if _, err := m.deps.DevStudio.UpdateSkill(ctx, strings.TrimSpace(orgID), strings.TrimSpace(e.ResourceID), devstudio.UpdateSkillInput{
 				Enabled: &en,
 			}); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		case fitout.AssetKindChannel, fitout.AssetKindKBDoc, fitout.AssetKindResidentAgent:
+			if err := m.deactivateDeclarativeEntry(ctx, strings.TrimSpace(orgID), e); err != nil && firstErr == nil {
 				firstErr = err
 			}
 		}

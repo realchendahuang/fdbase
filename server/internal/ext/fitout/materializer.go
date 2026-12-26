@@ -27,9 +27,12 @@ const (
 	AssetKindToneBlock   = "tone_block"
 	AssetKindKBDocument  = "kb_document"
 	AssetKindVFSTemplate = "vfs_template"
-	AssetKindDemoSeed    = "demo_seed"
-	AssetKindRole        = "role"
-	AssetKindOntology    = "ontology"
+	AssetKindDemoSeed      = "demo_seed"
+	AssetKindRole          = "role"
+	AssetKindOntology      = "ontology"
+	AssetKindChannel       = "channel"
+	AssetKindKBDoc         = "kb_doc"
+	AssetKindResidentAgent = "resident_agent"
 )
 
 // Drift resolution outcomes reported during Day-2 plan & upgrade transitions.
@@ -128,9 +131,13 @@ type MaterializeReport struct {
 	VFSTemplates             MaterializedResourceSummary   `json:"vfs_templates"`
 	DemoSeeds                MaterializedResourceSummary   `json:"demo_seeds"`
 	Roles                    MaterializedResourceSummary   `json:"roles"`
+	Channels                 MaterializedResourceSummary   `json:"channels"`
+	KBDocs                   MaterializedResourceSummary   `json:"kb_docs"`
+	ResidentAgents           MaterializedResourceSummary   `json:"resident_agents"`
 	AssetDrifts              []AssetDriftItem              `json:"asset_drifts,omitempty"`
 	SecretReadiness          []SecretReadinessStatus       `json:"secret_readiness,omitempty"`
 	SecretsReady             bool                          `json:"secrets_ready"`
+	ComponentStatuses        []ComponentPlanStatus         `json:"component_statuses,omitempty"`
 	PendingEcosystemPackages []EcosystemPackageRequirement `json:"pending_ecosystem_packages,omitempty"`
 }
 
@@ -148,6 +155,9 @@ func (r *MaterializeReport) Normalize() *MaterializeReport {
 	r.VFSTemplates.normalize()
 	r.DemoSeeds.normalize()
 	r.Roles.normalize()
+	r.Channels.normalize()
+	r.KBDocs.normalize()
+	r.ResidentAgents.normalize()
 	r.SecretsReady = true
 	for _, sr := range r.SecretReadiness {
 		if sr.Required && !sr.Configured {
@@ -164,7 +174,8 @@ func (r *MaterializeReport) TotalCreated() int {
 		return 0
 	}
 	return r.Spaces.Created + r.Tables.Created + r.Workflows.Created + r.Skills.Created +
-		r.ToneBlocks.Created + r.KBDocuments.Created + r.VFSTemplates.Created + r.DemoSeeds.Created + r.Roles.Created
+		r.ToneBlocks.Created + r.KBDocuments.Created + r.VFSTemplates.Created + r.DemoSeeds.Created + r.Roles.Created +
+		r.Channels.Created + r.KBDocs.Created + r.ResidentAgents.Created
 }
 
 // TotalUpdated returns the total number of updated resources across all asset kinds.
@@ -173,7 +184,8 @@ func (r *MaterializeReport) TotalUpdated() int {
 		return 0
 	}
 	return r.Spaces.Updated + r.Tables.Updated + r.Workflows.Updated + r.Skills.Updated +
-		r.ToneBlocks.Updated + r.KBDocuments.Updated + r.VFSTemplates.Updated + r.DemoSeeds.Updated + r.Roles.Updated
+		r.ToneBlocks.Updated + r.KBDocuments.Updated + r.VFSTemplates.Updated + r.DemoSeeds.Updated + r.Roles.Updated +
+		r.Channels.Updated + r.KBDocs.Updated + r.ResidentAgents.Updated
 }
 
 // TotalReused returns the total number of unchanged reused resources across all asset kinds.
@@ -182,7 +194,8 @@ func (r *MaterializeReport) TotalReused() int {
 		return 0
 	}
 	return r.Spaces.Reused + r.Tables.Reused + r.Workflows.Reused + r.Skills.Reused +
-		r.ToneBlocks.Reused + r.KBDocuments.Reused + r.VFSTemplates.Reused + r.DemoSeeds.Reused + r.Roles.Reused
+		r.ToneBlocks.Reused + r.KBDocuments.Reused + r.VFSTemplates.Reused + r.DemoSeeds.Reused + r.Roles.Reused +
+		r.Channels.Reused + r.KBDocs.Reused + r.ResidentAgents.Reused
 }
 
 // ToMap converts MaterializeReport into a canonical JSON map suitable for JSONB persistence.

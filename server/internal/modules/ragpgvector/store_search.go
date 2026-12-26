@@ -2,17 +2,25 @@ package ragpgvector
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
 	"github.com/fdbase/fdbase/server/internal/ext/contracts"
 	"github.com/fdbase/fdbase/server/internal/platform/db"
+	"github.com/fdbase/fdbase/server/internal/platform/drivers"
+	"github.com/fdbase/fdbase/server/pkg/extsdk"
 )
 
 // Search executes permission-first dual-track FTS or single-SQL RRF hybrid search over document_chunks.
+// By default, SQL pre-filters on:
+//   allowed_principals && $caller_principals::text[] AND lifecycle_status = 'published'
+// and weights RRF scores by authority_score * (0.85 + 0.15 * exp(-delta_t / 180d)).
 func (s *Store) Search(ctx context.Context, in contracts.ChunkSearchQuery) ([]contracts.ChunkSearchHit, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -54,34 +62,125 @@ func (s *Store) Search(ctx context.Context, in contracts.ChunkSearchQuery) ([]co
 		efSearch = defaultHNSWEfSearch
 	}
 
-	filterPrincipals := in.AllowedPrincipals != nil
-	allowedPrincipals := normalizeStringList(in.AllowedPrincipals)
-	if filterPrincipals && len(allowedPrincipals) == 0 {
-		return []contracts.ChunkSearchHit{}, nil
+	// Resolve caller principals: prefer CallerPrincipals, fallback to AllowedPrincipals,
+	// and when both are nil default to space-level principals ['space:<id>'] so
+	// allowed_principals && $caller_principals::text[] is ALWAYS enforced in SQL
+	// (fail-closed for restricted docs while staying compatible with public space docs).
+	var callerPrincipals []string
+	switch {
+	case in.CallerPrincipals != nil:
+		callerPrincipals = normalizeStringList(in.CallerPrincipals)
+		if len(callerPrincipals) == 0 {
+			return []contracts.ChunkSearchHit{}, nil
+		}
+	case in.AllowedPrincipals != nil:
+		callerPrincipals = normalizeStringList(in.AllowedPrincipals)
+		if len(callerPrincipals) == 0 {
+			return []contracts.ChunkSearchHit{}, nil
+		}
+	default:
+		callerPrincipals = make([]string, len(allowedSpaces))
+		for i, sid := range allowedSpaces {
+			callerPrincipals[i] = "space:" + sid
+		}
+	}
+
+	lifecycleStatuses := normalizeLowerStringList(in.LifecycleStatuses)
+	if len(lifecycleStatuses) == 0 {
+		lifecycleStatuses = []string{"published"}
 	}
 
 	providers := normalizeStringList(in.SourceProviders)
 	kinds := normalizeStringList(in.SourceKinds)
 	parts := db.SplitSearchQuery(in.Query)
 
+	var hits []contracts.ChunkSearchHit
 	if len(in.QueryEmbedding) == 0 || !s.HasPGVector(ctx) {
 		if parts.IsEmpty() {
 			return []contracts.ChunkSearchHit{}, nil
 		}
-		return s.searchLexicalOnly(ctx, allowedSpaces, allowedPrincipals, filterPrincipals, providers, kinds, parts, topK)
+		hits, err = s.searchLexicalOnly(
+			ctx, allowedSpaces, callerPrincipals, lifecycleStatuses,
+			in.ExcludeHighInjectionRisk, providers, kinds, parts, topK, candLimit, rrfK,
+		)
+	} else {
+		hits, err = s.searchHybridRRF(
+			ctx, allowedSpaces, callerPrincipals, lifecycleStatuses,
+			in.ExcludeHighInjectionRisk, providers, kinds, parts, in, topK, candLimit, rrfK, efSearch,
+		)
 	}
-	return s.searchHybridRRF(ctx, allowedSpaces, allowedPrincipals, filterPrincipals, providers, kinds, parts, in, topK, candLimit, rrfK, efSearch)
+	if err != nil {
+		return nil, err
+	}
+
+	// Single-query ACL-safe parent chunk expansion when requested.
+	if in.ExpandParent && len(hits) > 0 {
+		if expErr := s.expandParentChunks(ctx, hits, callerPrincipals, lifecycleStatuses, in.ExcludeHighInjectionRisk); expErr != nil {
+			return nil, expErr
+		}
+	}
+
+	// Optional thin post-retrieval reranking hook.
+	if in.Reranker != nil && len(hits) > 0 {
+		reranked, rErr := in.Reranker.Rerank(ctx, in.Query, hits)
+		if rErr != nil {
+			return nil, fmt.Errorf("ragpgvector: rerank hits: %w", rErr)
+		}
+		hits = reranked
+	}
+
+	// Emit kb.gap.detected on 0-hit or low-confidence retrieval when EventBus is attached.
+	s.maybeEmitKnowledgeGap(ctx, allowedSpaces[0], in.Query, hits)
+
+	return hits, nil
+}
+
+func (s *Store) maybeEmitKnowledgeGap(ctx context.Context, spaceID, query string, hits []contracts.ChunkSearchHit) {
+	q := strings.TrimSpace(query)
+	if q == "" || spaceID == "" {
+		return
+	}
+	bus, threshold := s.resolveEventBus()
+	if bus == nil {
+		return
+	}
+	if len(hits) > 0 && hits[0].Score >= threshold {
+		return
+	}
+	gapID := uuid.NewString()
+	payload := extsdk.KBGapDetectedPayload{
+		SpaceID:   spaceID,
+		GapID:     gapID,
+		Query:     q,
+		MissCount: 1,
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return
+	}
+	_ = bus.Publish(ctx, drivers.Event{
+		SpecVersion: drivers.CloudEventsSpecVersion,
+		ID:          uuid.NewString(),
+		Type:        extsdk.EventKBGapDetected,
+		Source:      "/modules/ragpgvector/search",
+		SpaceID:     spaceID,
+		Time:        time.Now().UTC(),
+		Data:        raw,
+	})
 }
 
 func (s *Store) searchLexicalOnly(
 	ctx context.Context,
 	allowedSpaces []string,
-	allowedPrincipals []string,
-	filterPrincipals bool,
+	callerPrincipals []string,
+	lifecycleStatuses []string,
+	excludeHighInjectionRisk bool,
 	providers []string,
 	kinds []string,
 	parts db.SearchQueryParts,
 	topK int,
+	candLimit int,
+	rrfK int,
 ) ([]contracts.ChunkSearchHit, error) {
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
 	if err != nil {
@@ -104,16 +203,25 @@ func (s *Store) searchLexicalOnly(
 	b.WriteArg(parts.EnglishTerms)
 	b.WriteString(`), ''::tsquery)
     ) AS q
-)
-SELECT d.id::text, d.space_id::text, d.source_provider, d.source_kind, d.source_uri, d.source_rev,
-       d.chunk_index, d.heading_path, d.content, d.anchor_meta,
-       ts_rank_cd(d.search_tokens, lex_q.q)::float8 AS score
-FROM document_chunks d, lex_q
-WHERE lex_q.q IS NOT NULL
-  AND d.space_id = ANY(`)
+),
+lex_hits AS (
+    SELECT d.id,
+           ROW_NUMBER() OVER (ORDER BY ts_rank_cd(d.search_tokens, lex_q.q) DESC, d.created_at DESC) AS lex_rank
+    FROM document_chunks d, lex_q
+    WHERE lex_q.q IS NOT NULL
+      AND d.space_id = ANY(`)
 	b.WriteArg(allowedSpaces)
-	b.WriteString(`::uuid[])`)
+	b.WriteString(`::uuid[])
+      AND d.allowed_principals && `)
+	b.WriteArg(callerPrincipals)
+	b.WriteString(`::text[]
+      AND d.lifecycle_status = ANY(`)
+	b.WriteArg(lifecycleStatuses)
+	b.WriteString(`::text[])`)
 
+	if excludeHighInjectionRisk {
+		b.WriteString(` AND d.injection_risk <> 'high'`)
+	}
 	if len(providers) > 0 {
 		b.WriteString(` AND d.source_provider = ANY(`)
 		b.WriteArg(providers)
@@ -124,14 +232,21 @@ WHERE lex_q.q IS NOT NULL
 		b.WriteArg(kinds)
 		b.WriteString(`::text[])`)
 	}
-	if filterPrincipals {
-		b.WriteString(` AND (NOT (d.anchor_meta ? 'allowed_principals') OR EXISTS (SELECT 1 FROM jsonb_array_elements_text(d.anchor_meta->'allowed_principals') AS p(val) WHERE p.val = ANY(`)
-		b.WriteArg(allowedPrincipals)
-		b.WriteString(`::text[])))`)
-	}
 
 	b.WriteString(` AND d.search_tokens @@ lex_q.q
-ORDER BY score DESC, d.created_at DESC
+    LIMIT `)
+	b.WriteArg(candLimit)
+	b.WriteString(`
+)
+SELECT c.id::text, c.space_id::text, c.source_provider, c.source_kind, c.source_uri, c.source_rev,
+       c.chunk_index, c.parent_chunk_index, c.heading_path, c.content, c.anchor_meta,
+       c.lifecycle_status, c.authority_score, c.injection_risk,
+       ((1.0 / (`)
+	b.WriteArg(rrfK)
+	b.WriteString(` + l.lex_rank)) * c.authority_score * (0.85 + 0.15 * EXP(-GREATEST(EXTRACT(EPOCH FROM (now() - COALESCE(c.published_at, c.created_at))) / 86400.0, 0.0) / 180.0)))::float8 AS score
+FROM lex_hits l
+JOIN document_chunks c ON c.id = l.id
+ORDER BY score DESC, c.created_at DESC
 LIMIT `)
 	b.WriteArg(topK)
 
@@ -168,8 +283,9 @@ LIMIT `)
 func (s *Store) searchHybridRRF(
 	ctx context.Context,
 	allowedSpaces []string,
-	allowedPrincipals []string,
-	filterPrincipals bool,
+	callerPrincipals []string,
+	lifecycleStatuses []string,
+	excludeHighInjectionRisk bool,
 	providers []string,
 	kinds []string,
 	parts db.SearchQueryParts,
@@ -197,30 +313,14 @@ func (s *Store) searchHybridRRF(
 		return nil, err
 	}
 
-	var sqlStr string
-	var args []any
-
-	if len(providers) == 0 && len(kinds) == 0 && !filterPrincipals {
-		sqlStr, err = BuildHybridSearchSQL(HybridSearchSpec{
-			TableName:      TableName,
-			EmbeddingModel: in.EmbeddingModel,
-			EmbeddingDim:   dim,
-			CandidateLimit: candLimit,
-			RRFK:           rrfK,
-		})
-		if err != nil {
-			return nil, err
-		}
-		args = []any{vecLit, allowedSpaces, parts.SimpleTerms, topK, parts.EnglishTerms}
-	} else {
-		sqlStr, args, err = buildFilteredHybridSearchSQLWithPrincipals(
-			in.EmbeddingModel, dim, candLimit, rrfK,
-			vecLit, allowedSpaces, parts.SimpleTerms, topK, parts.EnglishTerms,
-			providers, kinds, allowedPrincipals, filterPrincipals,
-		)
-		if err != nil {
-			return nil, err
-		}
+	sqlStr, args, err := buildGovernedHybridSearchSQL(
+		in.EmbeddingModel, dim, candLimit, rrfK,
+		vecLit, allowedSpaces, parts.SimpleTerms, topK, parts.EnglishTerms,
+		callerPrincipals, lifecycleStatuses, excludeHighInjectionRisk,
+		providers, kinds,
+	)
+	if err != nil {
+		return nil, err
 	}
 
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
@@ -249,7 +349,10 @@ func (s *Store) searchHybridRRF(
 			if parts.IsEmpty() {
 				return []contracts.ChunkSearchHit{}, nil
 			}
-			return s.searchLexicalOnly(ctx, allowedSpaces, allowedPrincipals, filterPrincipals, providers, kinds, parts, topK)
+			return s.searchLexicalOnly(
+				ctx, allowedSpaces, callerPrincipals, lifecycleStatuses,
+				excludeHighInjectionRisk, providers, kinds, parts, topK, candLimit, rrfK,
+			)
 		}
 		return nil, fmt.Errorf("ragpgvector: hybrid search preamble: %w", err)
 	}
@@ -262,7 +365,10 @@ func (s *Store) searchHybridRRF(
 			if parts.IsEmpty() {
 				return []contracts.ChunkSearchHit{}, nil
 			}
-			return s.searchLexicalOnly(ctx, allowedSpaces, allowedPrincipals, filterPrincipals, providers, kinds, parts, topK)
+			return s.searchLexicalOnly(
+				ctx, allowedSpaces, callerPrincipals, lifecycleStatuses,
+				excludeHighInjectionRisk, providers, kinds, parts, topK, candLimit, rrfK,
+			)
 		}
 		return nil, fmt.Errorf("ragpgvector: hybrid search query: %w", err)
 	}
@@ -280,7 +386,7 @@ func (s *Store) searchHybridRRF(
 	return hits, nil
 }
 
-func buildFilteredHybridSearchSQL(
+func buildGovernedHybridSearchSQL(
 	embeddingModel string,
 	embeddingDim int,
 	candLimit int,
@@ -290,30 +396,11 @@ func buildFilteredHybridSearchSQL(
 	simpleTerms string,
 	topK int,
 	englishTerms string,
+	callerPrincipals []string,
+	lifecycleStatuses []string,
+	excludeHighInjectionRisk bool,
 	providers []string,
 	kinds []string,
-) (string, []any, error) {
-	return buildFilteredHybridSearchSQLWithPrincipals(
-		embeddingModel, embeddingDim, candLimit, rrfK,
-		vecLit, allowedSpaces, simpleTerms, topK, englishTerms,
-		providers, kinds, nil, false,
-	)
-}
-
-func buildFilteredHybridSearchSQLWithPrincipals(
-	embeddingModel string,
-	embeddingDim int,
-	candLimit int,
-	rrfK int,
-	vecLit string,
-	allowedSpaces []string,
-	simpleTerms string,
-	topK int,
-	englishTerms string,
-	providers []string,
-	kinds []string,
-	allowedPrincipals []string,
-	filterPrincipals bool,
 ) (string, []any, error) {
 	modelLit, err := db.InlineEmbeddingModelLiteral(embeddingModel)
 	if err != nil {
@@ -323,8 +410,15 @@ func buildFilteredHybridSearchSQLWithPrincipals(
 		return "", nil, err
 	}
 
-	args := []any{vecLit, allowedSpaces, simpleTerms, topK, englishTerms}
+	args := []any{vecLit, allowedSpaces, simpleTerms, topK, englishTerms, callerPrincipals, lifecycleStatuses}
 	var vecFilter, lexFilter strings.Builder
+	vecFilter.WriteString(" AND allowed_principals && $6::text[] AND lifecycle_status = ANY($7::text[])")
+	lexFilter.WriteString(" AND d.allowed_principals && $6::text[] AND d.lifecycle_status = ANY($7::text[])")
+
+	if excludeHighInjectionRisk {
+		vecFilter.WriteString(" AND injection_risk <> 'high'")
+		lexFilter.WriteString(" AND d.injection_risk <> 'high'")
+	}
 	if len(providers) > 0 {
 		args = append(args, providers)
 		pIdx := len(args)
@@ -336,12 +430,6 @@ func buildFilteredHybridSearchSQLWithPrincipals(
 		kIdx := len(args)
 		fmt.Fprintf(&vecFilter, " AND source_kind = ANY($%d::text[])", kIdx)
 		fmt.Fprintf(&lexFilter, " AND d.source_kind = ANY($%d::text[])", kIdx)
-	}
-	if filterPrincipals {
-		args = append(args, allowedPrincipals)
-		prIdx := len(args)
-		fmt.Fprintf(&vecFilter, " AND (NOT (anchor_meta ? 'allowed_principals') OR EXISTS (SELECT 1 FROM jsonb_array_elements_text(anchor_meta->'allowed_principals') AS p(val) WHERE p.val = ANY($%d::text[])))", prIdx)
-		fmt.Fprintf(&lexFilter, " AND (NOT (d.anchor_meta ? 'allowed_principals') OR EXISTS (SELECT 1 FROM jsonb_array_elements_text(d.anchor_meta->'allowed_principals') AS p(val) WHERE p.val = ANY($%d::text[])))", prIdx)
 	}
 
 	sqlStr := fmt.Sprintf(`WITH vec_hits AS (
@@ -371,14 +459,142 @@ rrf AS (
     FROM vec_hits v FULL OUTER JOIN lex_hits l ON v.id = l.id
 )
 SELECT c.id::text, c.space_id::text, c.source_provider, c.source_kind, c.source_uri, c.source_rev,
-       c.chunk_index, c.heading_path, c.content, c.anchor_meta, r.rrf_score::float8
+       c.chunk_index, c.parent_chunk_index, c.heading_path, c.content, c.anchor_meta,
+       c.lifecycle_status, c.authority_score, c.injection_risk,
+       (r.rrf_score * c.authority_score * (0.85 + 0.15 * EXP(-GREATEST(EXTRACT(EPOCH FROM (now() - COALESCE(c.published_at, c.created_at))) / 86400.0, 0.0) / 180.0)))::float8 AS score
 FROM rrf r JOIN document_chunks c ON c.id = r.id
-ORDER BY r.rrf_score DESC LIMIT $4`,
+ORDER BY score DESC, c.created_at DESC LIMIT $4`,
 		modelLit, embeddingDim, vecFilter.String(), embeddingDim, embeddingDim, candLimit,
 		lexFilter.String(), candLimit,
 		rrfK, rrfK,
 	)
 	return sqlStr, args, nil
+}
+
+// expandParentChunks fetches parent chunk contents for all hits with parent_chunk_index >= 0
+// in a single IN / ANY query strictly respecting allowed_principals, lifecycle_status, and injection_risk.
+func (s *Store) expandParentChunks(
+	ctx context.Context,
+	hits []contracts.ChunkSearchHit,
+	callerPrincipals []string,
+	lifecycleStatuses []string,
+	excludeHighInjectionRisk bool,
+) error {
+	type parentKey struct {
+		spaceID    string
+		provider   string
+		sourceURI  string
+		chunkIndex int
+	}
+
+	spaceSet := make(map[string]struct{})
+	uriSet := make(map[string]struct{})
+	idxSet := make(map[int32]struct{})
+	wanted := make(map[parentKey]struct{})
+
+	for _, h := range hits {
+		if h.ParentChunkIndex < 0 {
+			continue
+		}
+		k := parentKey{
+			spaceID:    h.SpaceID,
+			provider:   h.SourceProvider,
+			sourceURI:  h.SourceURI,
+			chunkIndex: h.ParentChunkIndex,
+		}
+		wanted[k] = struct{}{}
+		spaceSet[h.SpaceID] = struct{}{}
+		uriSet[h.SourceURI] = struct{}{}
+		idxSet[int32(h.ParentChunkIndex)] = struct{}{}
+	}
+	if len(wanted) == 0 {
+		return nil
+	}
+
+	spaces := make([]string, 0, len(spaceSet))
+	for sp := range spaceSet {
+		spaces = append(spaces, sp)
+	}
+	uris := make([]string, 0, len(uriSet))
+	for u := range uriSet {
+		uris = append(uris, u)
+	}
+	idxs := make([]int32, 0, len(idxSet))
+	for idx := range idxSet {
+		idxs = append(idxs, idx)
+	}
+
+	sqlStr := `
+		SELECT space_id::text, source_provider, source_uri, chunk_index, content
+		FROM document_chunks
+		WHERE space_id = ANY($1::uuid[])
+		  AND source_uri = ANY($2::text[])
+		  AND chunk_index = ANY($3::int[])
+		  AND allowed_principals && $4::text[]
+		  AND lifecycle_status = ANY($5::text[])`
+	if excludeHighInjectionRisk {
+		sqlStr += ` AND injection_risk <> 'high'`
+	}
+
+	rows, err := s.pool.Query(ctx, sqlStr, spaces, uris, idxs, callerPrincipals, lifecycleStatuses)
+	if err != nil {
+		return fmt.Errorf("ragpgvector: expand parent chunks: %w", err)
+	}
+	defer rows.Close()
+
+	parentContent := make(map[parentKey]string, len(wanted))
+	for rows.Next() {
+		var (
+			spID, prov, uri, content string
+			cIdx                     int
+		)
+		if err := rows.Scan(&spID, &prov, &uri, &cIdx, &content); err != nil {
+			return fmt.Errorf("ragpgvector: scan parent chunk: %w", err)
+		}
+		k := parentKey{spaceID: spID, provider: prov, sourceURI: uri, chunkIndex: cIdx}
+		if _, ok := wanted[k]; ok {
+			parentContent[k] = content
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("ragpgvector: iterate parent chunks: %w", err)
+	}
+
+	for i := range hits {
+		if hits[i].ParentChunkIndex < 0 {
+			continue
+		}
+		k := parentKey{
+			spaceID:    hits[i].SpaceID,
+			provider:   hits[i].SourceProvider,
+			sourceURI:  hits[i].SourceURI,
+			chunkIndex: hits[i].ParentChunkIndex,
+		}
+		if content, ok := parentContent[k]; ok {
+			hits[i].ParentContent = content
+		}
+	}
+	return nil
+}
+
+func normalizeLowerStringList(items []string) []string {
+	if len(items) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(items))
+	seen := make(map[string]struct{}, len(items))
+	for _, raw := range items {
+		s := strings.ToLower(strings.TrimSpace(raw))
+		if s == "" {
+			continue
+		}
+		if _, dup := seen[s]; dup {
+			continue
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
+	}
+	return out
 }
 
 func scanChunkSearchHits(rows pgx.Rows) ([]contracts.ChunkSearchHit, error) {
@@ -391,7 +607,8 @@ func scanChunkSearchHits(rows pgx.Rows) ([]contracts.ChunkSearchHit, error) {
 		)
 		if err := rows.Scan(
 			&hit.ID, &hit.SpaceID, &hit.SourceProvider, &hit.SourceKind, &hit.SourceURI, &hit.SourceRev,
-			&hit.ChunkIndex, &hit.HeadingPath, &hit.Content, &anchorRaw, &hit.Score,
+			&hit.ChunkIndex, &hit.ParentChunkIndex, &hit.HeadingPath, &hit.Content, &anchorRaw,
+			&hit.LifecycleStatus, &hit.AuthorityScore, &hit.InjectionRisk, &hit.Score,
 		); err != nil {
 			return nil, fmt.Errorf("ragpgvector: scan search hit: %w", err)
 		}

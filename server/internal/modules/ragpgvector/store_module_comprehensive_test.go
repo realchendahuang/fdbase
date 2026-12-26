@@ -112,19 +112,23 @@ func TestEmbeddedMigrationsAndHelpers(t *testing.T) {
 		t.Fatalf("escapeLikePrefix = %q, want %q", got, `a\\b\%c\_d`)
 	}
 
-	// buildFilteredHybridSearchSQL
-	if _, _, err := buildFilteredHybridSearchSQL("bad model!", 4, 20, 60, "[1,0,0,0]", []string{u1}, "hi", 5, "hi", []string{"vfs"}, nil); err == nil {
+	// buildGovernedHybridSearchSQL
+	if _, _, err := buildGovernedHybridSearchSQL("bad model!", 4, 20, 60, "[1,0,0,0]", []string{u1}, "hi", 5, "hi", []string{"space:" + u1}, []string{"published"}, true, []string{"vfs"}, nil); err == nil {
 		t.Fatal("expected error for invalid embedding model")
 	}
-	if _, _, err := buildFilteredHybridSearchSQL("text-embed-3", 0, 20, 60, "[1,0,0,0]", []string{u1}, "hi", 5, "hi", []string{"vfs"}, nil); err == nil {
+	if _, _, err := buildGovernedHybridSearchSQL("text-embed-3", 0, 20, 60, "[1,0,0,0]", []string{u1}, "hi", 5, "hi", []string{"space:" + u1}, []string{"published"}, true, []string{"vfs"}, nil); err == nil {
 		t.Fatal("expected error for invalid embedding dim")
 	}
-	sqlStr, args, err := buildFilteredHybridSearchSQL("text-embed-3", 4, 20, 60, "[1,0,0,0]", []string{u1}, "hi", 5, "hi", []string{"vfs"}, []string{"file"})
+	sqlStr, args, err := buildGovernedHybridSearchSQL("text-embed-3", 4, 20, 60, "[1,0,0,0]", []string{u1}, "hi", 5, "hi", []string{"space:" + u1}, []string{"published"}, true, []string{"vfs"}, []string{"file"})
 	if err != nil {
-		t.Fatalf("buildFilteredHybridSearchSQL: %v", err)
+		t.Fatalf("buildGovernedHybridSearchSQL: %v", err)
 	}
-	if len(args) != 7 || !strings.Contains(sqlStr, "source_provider = ANY($6::text[])") || !strings.Contains(sqlStr, "source_kind = ANY($7::text[])") {
-		t.Fatalf("unexpected filtered hybrid SQL args=%d sql=%s", len(args), sqlStr)
+	if len(args) != 9 ||
+		!strings.Contains(sqlStr, "allowed_principals && $6::text[]") ||
+		!strings.Contains(sqlStr, "lifecycle_status = ANY($7::text[])") ||
+		!strings.Contains(sqlStr, "source_provider = ANY($8::text[])") ||
+		!strings.Contains(sqlStr, "source_kind = ANY($9::text[])") {
+		t.Fatalf("unexpected governed hybrid SQL args=%d sql=%s", len(args), sqlStr)
 	}
 
 	// isMissingPGVectorError
@@ -801,6 +805,13 @@ func TestStorePG17_GracefulNoPGVectorDegradation(t *testing.T) {
 			embedding_dim      INT,
 			embedding_model    TEXT NOT NULL DEFAULT '',
 			search_tokens      TSVECTOR NOT NULL DEFAULT ''::tsvector,
+			lifecycle_status   TEXT NOT NULL DEFAULT 'published',
+			authority_score    DOUBLE PRECISION NOT NULL DEFAULT 1.0,
+			acl_scope_id       UUID,
+			allowed_principals TEXT[] NOT NULL DEFAULT '{}'::text[],
+			tags               TEXT[] NOT NULL DEFAULT '{}'::text[],
+			published_at       TIMESTAMPTZ,
+			injection_risk     TEXT NOT NULL DEFAULT 'none',
 			created_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
 			UNIQUE (space_id, source_provider, source_uri, chunk_index)
 		);

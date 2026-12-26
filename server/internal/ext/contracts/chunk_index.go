@@ -1,58 +1,83 @@
 package contracts
 
-import "context"
+import (
+	"context"
+	"time"
+)
 
 // ChunkRecord represents one structured text/provenance chunk submitted to or retrieved
 // from an optional RAG/chunk index backend (e.g. ext-rag-pgvector).
 type ChunkRecord struct {
-	ID               string         `json:"id,omitempty"`
+	ID                string         `json:"id,omitempty"`
+	SpaceID           string         `json:"space_id"`
+	SourceProvider    string         `json:"source_provider"`
+	SourceKind        string         `json:"source_kind"`
+	SourceURI         string         `json:"source_uri"`
+	SourceRev         string         `json:"source_rev"`
+	ChunkIndex        int            `json:"chunk_index"`
+	ParentChunkIndex  int            `json:"parent_chunk_index"`
+	BlockType         string         `json:"block_type"`
+	HeadingPath       string         `json:"heading_path"`
+	Content           string         `json:"content"`
+	AnchorMeta        map[string]any `json:"anchor_meta,omitempty"`
+	Embedding         []float32      `json:"embedding,omitempty"`
+	EmbeddingModel    string         `json:"embedding_model,omitempty"`
+	EmbeddingDim      int            `json:"embedding_dim,omitempty"`
+	LifecycleStatus   string         `json:"lifecycle_status,omitempty"`
+	AuthorityScore    float64        `json:"authority_score,omitempty"`
+	ACLScopeID        string         `json:"acl_scope_id,omitempty"`
+	AllowedPrincipals []string       `json:"allowed_principals,omitempty"`
+	Tags              []string       `json:"tags,omitempty"`
+	PublishedAt       *time.Time     `json:"published_at,omitempty"`
+	InjectionRisk     string         `json:"injection_risk,omitempty"`
+	SimpleTerms       string         `json:"-"`
+	EnglishTerms      string         `json:"-"`
+}
+
+// QueryReranker is a thin optional post-retrieval reranking interface (e.g. cross-encoder).
+type QueryReranker interface {
+	Rerank(ctx context.Context, query string, hits []ChunkSearchHit) ([]ChunkSearchHit, error)
+}
+
+// ChunkSearchQuery configures permission-first lexical or hybrid search over an optional chunk index.
+type ChunkSearchQuery struct {
+	AllowedSpaceIDs          []string
+	AllowedPrincipals        []string
+	CallerPrincipals         []string
+	LifecycleStatuses        []string
+	SourceProviders          []string
+	SourceKinds              []string
+	Query                    string
+	QueryEmbedding           []float32
+	EmbeddingModel           string
+	EmbeddingDim             int
+	TopK                     int
+	CandidateLimit           int
+	RRFK                     int
+	EfSearch                 int
+	ExpandParent             bool
+	ExcludeHighInjectionRisk bool
+	Reranker                 QueryReranker
+}
+
+// ChunkSearchHit is a single scored chunk returned by ChunkIndexStore.Search.
+type ChunkSearchHit struct {
+	ID               string         `json:"id"`
 	SpaceID          string         `json:"space_id"`
 	SourceProvider   string         `json:"source_provider"`
 	SourceKind       string         `json:"source_kind"`
 	SourceURI        string         `json:"source_uri"`
 	SourceRev        string         `json:"source_rev"`
 	ChunkIndex       int            `json:"chunk_index"`
-	ParentChunkIndex int            `json:"parent_chunk_index"`
-	BlockType        string         `json:"block_type"`
+	ParentChunkIndex int            `json:"parent_chunk_index,omitempty"`
 	HeadingPath      string         `json:"heading_path"`
 	Content          string         `json:"content"`
+	ParentContent    string         `json:"parent_content,omitempty"`
+	LifecycleStatus  string         `json:"lifecycle_status,omitempty"`
+	AuthorityScore   float64        `json:"authority_score,omitempty"`
+	InjectionRisk    string         `json:"injection_risk,omitempty"`
 	AnchorMeta       map[string]any `json:"anchor_meta,omitempty"`
-	Embedding        []float32      `json:"embedding,omitempty"`
-	EmbeddingModel   string         `json:"embedding_model,omitempty"`
-	EmbeddingDim     int            `json:"embedding_dim,omitempty"`
-	SimpleTerms      string         `json:"-"`
-	EnglishTerms     string         `json:"-"`
-}
-
-// ChunkSearchQuery configures permission-first lexical or hybrid search over an optional chunk index.
-type ChunkSearchQuery struct {
-	AllowedSpaceIDs   []string
-	AllowedPrincipals []string
-	SourceProviders   []string
-	SourceKinds       []string
-	Query             string
-	QueryEmbedding    []float32
-	EmbeddingModel    string
-	EmbeddingDim      int
-	TopK              int
-	CandidateLimit    int
-	RRFK              int
-	EfSearch          int
-}
-
-// ChunkSearchHit is a single scored chunk returned by ChunkIndexStore.Search.
-type ChunkSearchHit struct {
-	ID             string         `json:"id"`
-	SpaceID        string         `json:"space_id"`
-	SourceProvider string         `json:"source_provider"`
-	SourceKind     string         `json:"source_kind"`
-	SourceURI      string         `json:"source_uri"`
-	SourceRev      string         `json:"source_rev"`
-	ChunkIndex     int            `json:"chunk_index"`
-	HeadingPath    string         `json:"heading_path"`
-	Content        string         `json:"content"`
-	AnchorMeta     map[string]any `json:"anchor_meta,omitempty"`
-	Score          float64        `json:"score"`
+	Score            float64        `json:"score"`
 }
 
 // MemoryLeaseFunc acquires a bounded memory lease for heavy index DDL (e.g. HNSW builds)

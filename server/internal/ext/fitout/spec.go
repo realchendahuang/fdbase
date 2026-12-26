@@ -231,16 +231,19 @@ type FitoutAssets struct {
 
 // AssetsSummary is a deterministic, JSON-friendly summary of declarative Fit-Out assets.
 type AssetsSummary struct {
-	Spaces       []string `json:"spaces"`
-	Tables       []string `json:"tables"`
-	Workflows    []string `json:"workflows"`
-	Skills       []string `json:"skills"`
-	ToneBlocks   []string `json:"tone_blocks"`
-	KBDocuments  []string `json:"kb_documents,omitempty"`
-	VFSTemplates []string `json:"vfs_templates,omitempty"`
-	DemoSeeds    []string `json:"demo_seeds,omitempty"`
-	HasBrand     bool     `json:"has_brand"`
-	TotalAssets  int      `json:"total_assets"`
+	Spaces         []string `json:"spaces"`
+	Tables         []string `json:"tables"`
+	Workflows      []string `json:"workflows"`
+	Skills         []string `json:"skills"`
+	ToneBlocks     []string `json:"tone_blocks"`
+	KBDocuments    []string `json:"kb_documents,omitempty"`
+	VFSTemplates   []string `json:"vfs_templates,omitempty"`
+	DemoSeeds      []string `json:"demo_seeds,omitempty"`
+	Channels       []string `json:"channels,omitempty"`
+	KBDocs         []string `json:"kb_docs,omitempty"`
+	ResidentAgents []string `json:"resident_agents,omitempty"`
+	HasBrand       bool     `json:"has_brand"`
+	TotalAssets    int      `json:"total_assets"`
 }
 
 // Summary produces a normalized, sorted AssetsSummary from Assets.
@@ -362,7 +365,41 @@ type Spec struct {
 	Evals                     []string                      `json:"evals,omitempty"`
 	Roles                     []FitoutRoleSpec              `json:"roles,omitempty"`
 	RequiredSecrets           []RequiredSecretSpec          `json:"required_secrets,omitempty"`
+	Channels                  []ChannelSpec                 `json:"channels,omitempty"`
+	KBDocs                    []KBDocSpec                   `json:"kb_docs,omitempty"`
+	ResidentAgents            []ResidentAgentSpec           `json:"resident_agents,omitempty"`
 	Assets                    FitoutAssets                  `json:"assets,omitempty"`
+}
+
+// EffectiveAssetsSummary produces a normalized AssetsSummary combining Assets with
+// top-level declarative channels, kb_docs, and resident_agents.
+func (s Spec) EffectiveAssetsSummary() AssetsSummary {
+	sum := s.Assets.Summary()
+	if len(s.Channels) > 0 {
+		chSlugs := make([]string, 0, len(s.Channels))
+		for _, c := range s.Channels {
+			chSlugs = append(chSlugs, c.Slug)
+		}
+		sum.Channels = sortedNonEmptyCopy(chSlugs)
+		sum.TotalAssets += len(sum.Channels)
+	}
+	if len(s.KBDocs) > 0 {
+		docKeys := make([]string, 0, len(s.KBDocs))
+		for _, d := range s.KBDocs {
+			docKeys = append(docKeys, kbDocKey(d))
+		}
+		sum.KBDocs = sortedNonEmptyCopy(docKeys)
+		sum.TotalAssets += len(sum.KBDocs)
+	}
+	if len(s.ResidentAgents) > 0 {
+		agSlugs := make([]string, 0, len(s.ResidentAgents))
+		for _, a := range s.ResidentAgents {
+			agSlugs = append(agSlugs, a.Slug)
+		}
+		sum.ResidentAgents = sortedNonEmptyCopy(agSlugs)
+		sum.TotalAssets += len(sum.ResidentAgents)
+	}
+	return sum
 }
 
 // ParseSpec parses and strictly validates a fitout.json descriptor.
@@ -378,10 +415,17 @@ func ParseSpec(raw []byte) (*Spec, error) {
 	var camelProbe struct {
 		RequiresPluginsCamel []string             `json:"requiresPlugins"`
 		RequiredSecretsCamel []RequiredSecretSpec `json:"requiredSecrets"`
+		KBDocsCamel          []KBDocSpec          `json:"kbDocs"`
+		ResidentAgentsCamel  []ResidentAgentSpec  `json:"residentAgents"`
 		AssetsCamel          struct {
-			KBDocumentsCamel  []KBDocumentAsset  `json:"kbDocuments"`
-			VFSTemplatesCamel []VFSTemplateAsset `json:"vfsTemplates"`
-			DemoSeedsCamel    []DemoSeedAsset    `json:"demoSeeds"`
+			KBDocumentsCamel    []KBDocumentAsset   `json:"kbDocuments"`
+			VFSTemplatesCamel   []VFSTemplateAsset  `json:"vfsTemplates"`
+			DemoSeedsCamel      []DemoSeedAsset     `json:"demoSeeds"`
+			Channels            []ChannelSpec       `json:"channels"`
+			KBDocs              []KBDocSpec         `json:"kb_docs"`
+			KBDocsCamel         []KBDocSpec         `json:"kbDocs"`
+			ResidentAgents      []ResidentAgentSpec `json:"resident_agents"`
+			ResidentAgentsCamel []ResidentAgentSpec `json:"residentAgents"`
 		} `json:"assets"`
 	}
 	if err := json.Unmarshal(raw, &camelProbe); err == nil {
@@ -391,6 +435,12 @@ func ParseSpec(raw []byte) (*Spec, error) {
 		if len(camelProbe.RequiredSecretsCamel) > 0 && len(spec.RequiredSecrets) == 0 {
 			spec.RequiredSecrets = camelProbe.RequiredSecretsCamel
 		}
+		if len(camelProbe.KBDocsCamel) > 0 && len(spec.KBDocs) == 0 {
+			spec.KBDocs = camelProbe.KBDocsCamel
+		}
+		if len(camelProbe.ResidentAgentsCamel) > 0 && len(spec.ResidentAgents) == 0 {
+			spec.ResidentAgents = camelProbe.ResidentAgentsCamel
+		}
 		if len(camelProbe.AssetsCamel.KBDocumentsCamel) > 0 && len(spec.Assets.KBDocuments) == 0 {
 			spec.Assets.KBDocuments = camelProbe.AssetsCamel.KBDocumentsCamel
 		}
@@ -399,6 +449,23 @@ func ParseSpec(raw []byte) (*Spec, error) {
 		}
 		if len(camelProbe.AssetsCamel.DemoSeedsCamel) > 0 && len(spec.Assets.DemoSeeds) == 0 {
 			spec.Assets.DemoSeeds = camelProbe.AssetsCamel.DemoSeedsCamel
+		}
+		if len(spec.Channels) == 0 && len(camelProbe.AssetsCamel.Channels) > 0 {
+			spec.Channels = camelProbe.AssetsCamel.Channels
+		}
+		if len(spec.KBDocs) == 0 {
+			if len(camelProbe.AssetsCamel.KBDocs) > 0 {
+				spec.KBDocs = camelProbe.AssetsCamel.KBDocs
+			} else if len(camelProbe.AssetsCamel.KBDocsCamel) > 0 {
+				spec.KBDocs = camelProbe.AssetsCamel.KBDocsCamel
+			}
+		}
+		if len(spec.ResidentAgents) == 0 {
+			if len(camelProbe.AssetsCamel.ResidentAgents) > 0 {
+				spec.ResidentAgents = camelProbe.AssetsCamel.ResidentAgents
+			} else if len(camelProbe.AssetsCamel.ResidentAgentsCamel) > 0 {
+				spec.ResidentAgents = camelProbe.AssetsCamel.ResidentAgentsCamel
+			}
 		}
 	}
 	if err := spec.Validate(); err != nil {
@@ -476,6 +543,9 @@ func (s *Spec) Validate() error {
 		s.RequiresPlugins = normalized
 	}
 	if err := validateRolesAndSecrets(s); err != nil {
+		return err
+	}
+	if err := validateDeclarativeWorkspaceSpecs(s); err != nil {
 		return err
 	}
 	if err := validateExtendedAssetPaths(&s.Assets); err != nil {

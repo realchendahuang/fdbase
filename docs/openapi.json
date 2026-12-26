@@ -2218,6 +2218,15 @@
       "AssetsSummary": {
         "additionalProperties": false,
         "properties": {
+          "channels": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "demo_seeds": {
             "items": {
               "type": "string"
@@ -2230,7 +2239,25 @@
           "has_brand": {
             "type": "boolean"
           },
+          "kb_docs": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "kb_documents": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "resident_agents": {
             "items": {
               "type": "string"
             },
@@ -5102,6 +5129,43 @@
         ],
         "type": "object"
       },
+      "ChannelSpec": {
+        "additionalProperties": false,
+        "properties": {
+          "default_agents": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "pinned_welcome_md": {
+            "type": "string"
+          },
+          "slug": {
+            "type": "string"
+          },
+          "space_slug": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "topic": {
+            "type": "string"
+          },
+          "visibility": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "slug",
+          "title"
+        ],
+        "type": "object"
+      },
       "ChannelTestResult": {
         "additionalProperties": false,
         "properties": {
@@ -5512,6 +5576,32 @@
         },
         "required": [
           "source_rel_path"
+        ],
+        "type": "object"
+      },
+      "ComponentPlanStatus": {
+        "additionalProperties": false,
+        "properties": {
+          "affected_assets": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "component": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "required_plugin": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "component",
+          "status"
         ],
         "type": "object"
       },
@@ -9092,6 +9182,40 @@
         },
         "required": [
           "decision"
+        ],
+        "type": "object"
+      },
+      "DeclarativeAssetsDiff": {
+        "additionalProperties": false,
+        "properties": {
+          "channels": {
+            "$ref": "#/components/schemas/ResourceDiff"
+          },
+          "kb_docs": {
+            "$ref": "#/components/schemas/ResourceDiff"
+          },
+          "preserved_tenant_overrides": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "resident_agents": {
+            "$ref": "#/components/schemas/ResourceDiff"
+          },
+          "safe_non_destructive": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "channels",
+          "kb_docs",
+          "resident_agents",
+          "preserved_tenant_overrides",
+          "safe_non_destructive"
         ],
         "type": "object"
       },
@@ -15368,6 +15492,43 @@
         ],
         "type": "object"
       },
+      "KBDocSpec": {
+        "additionalProperties": false,
+        "properties": {
+          "asset_ref": {
+            "type": "string"
+          },
+          "content_md": {
+            "type": "string"
+          },
+          "lifecycle_status": {
+            "type": "string"
+          },
+          "rel_path": {
+            "type": "string"
+          },
+          "space_slug": {
+            "type": "string"
+          },
+          "taxonomy_tags": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "rel_path",
+          "title"
+        ],
+        "type": "object"
+      },
       "KBDocumentAsset": {
         "additionalProperties": false,
         "properties": {
@@ -18586,7 +18747,22 @@
               "null"
             ]
           },
+          "channels": {
+            "$ref": "#/components/schemas/MaterializedResourceSummary"
+          },
+          "component_statuses": {
+            "items": {
+              "$ref": "#/components/schemas/ComponentPlanStatus"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "demo_seeds": {
+            "$ref": "#/components/schemas/MaterializedResourceSummary"
+          },
+          "kb_docs": {
             "$ref": "#/components/schemas/MaterializedResourceSummary"
           },
           "kb_documents": {
@@ -18600,6 +18776,9 @@
               "array",
               "null"
             ]
+          },
+          "resident_agents": {
+            "$ref": "#/components/schemas/MaterializedResourceSummary"
           },
           "roles": {
             "$ref": "#/components/schemas/MaterializedResourceSummary"
@@ -18645,6 +18824,9 @@
           "vfs_templates",
           "demo_seeds",
           "roles",
+          "channels",
+          "kb_docs",
+          "resident_agents",
           "secrets_ready"
         ],
         "type": "object"
@@ -24466,6 +24648,41 @@
         ],
         "type": "object"
       },
+      "ResidentAgentSpec": {
+        "additionalProperties": false,
+        "properties": {
+          "allowed_tools": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "display_name": {
+            "type": "string"
+          },
+          "role_prompt": {
+            "type": "string"
+          },
+          "slug": {
+            "type": "string"
+          },
+          "space_slug": {
+            "type": "string"
+          },
+          "wakeup_policy": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "slug",
+          "display_name",
+          "role_prompt"
+        ],
+        "type": "object"
+      },
       "ResolveConflictInputBody": {
         "additionalProperties": false,
         "properties": {
@@ -24587,6 +24804,43 @@
           "comments_count",
           "panels",
           "actions"
+        ],
+        "type": "object"
+      },
+      "ResourceDiff": {
+        "additionalProperties": false,
+        "properties": {
+          "added": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "removed": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "updated": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "added",
+          "updated"
         ],
         "type": "object"
       },
@@ -26108,6 +26362,10 @@
             "additionalProperties": {},
             "type": "object"
           },
+          "authority_score": {
+            "format": "double",
+            "type": "number"
+          },
           "chunk_id": {
             "type": "string"
           },
@@ -26116,6 +26374,15 @@
             "type": "integer"
           },
           "heading_path": {
+            "type": "string"
+          },
+          "injection_risk": {
+            "type": "string"
+          },
+          "lifecycle_status": {
+            "type": "string"
+          },
+          "parent_content": {
             "type": "string"
           },
           "score": {
@@ -27629,6 +27896,15 @@
           "assets": {
             "$ref": "#/components/schemas/FitoutAssets"
           },
+          "channels": {
+            "items": {
+              "$ref": "#/components/schemas/ChannelSpec"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "defaults": {
             "additionalProperties": {},
             "type": "object"
@@ -27642,6 +27918,15 @@
           "evals": {
             "items": {
               "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "kb_docs": {
+            "items": {
+              "$ref": "#/components/schemas/KBDocSpec"
             },
             "type": [
               "array",
@@ -27687,6 +27972,15 @@
           "requires_plugins": {
             "items": {
               "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "resident_agents": {
+            "items": {
+              "$ref": "#/components/schemas/ResidentAgentSpec"
             },
             "type": [
               "array",
@@ -29829,6 +30123,15 @@
           "assets_summary": {
             "$ref": "#/components/schemas/AssetsSummary"
           },
+          "component_statuses": {
+            "items": {
+              "$ref": "#/components/schemas/ComponentPlanStatus"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "conflicting_tenant_overrides": {
             "items": {
               "type": "string"
@@ -29837,6 +30140,9 @@
               "array",
               "null"
             ]
+          },
+          "declarative_diff": {
+            "$ref": "#/components/schemas/DeclarativeAssetsDiff"
           },
           "from_version": {
             "type": "string"

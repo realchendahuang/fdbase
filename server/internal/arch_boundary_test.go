@@ -484,6 +484,7 @@ var knownL3APIPkgs = map[string]bool{
 	"ontology":     true,
 	"refinery":     true,
 	"search":       true,
+	"synergy":      true,
 	"tables":       true,
 	"workflows":    true,
 }
