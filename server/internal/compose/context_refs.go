@@ -8,6 +8,7 @@ import (
 
 	"github.com/fdbase/fdbase/server/internal/compose/providers"
 	"github.com/fdbase/fdbase/server/internal/core/auth"
+	"github.com/fdbase/fdbase/server/internal/ext/contracts"
 	"github.com/fdbase/fdbase/server/internal/ext/registry"
 	extruntime "github.com/fdbase/fdbase/server/internal/ext/runtime"
 	"github.com/fdbase/fdbase/server/internal/modules/devstudio"
@@ -82,6 +83,81 @@ type ContextRefSearchService struct {
 	ExtRegistry    *registry.Registry
 	SearchRegistry *extruntime.SearchRegistry
 	Container      *extruntime.Container
+}
+
+var (
+	contextRefCapTablesStore      = extruntime.NewToken[*tables.Store]("mod.svc.tables", "v2")
+	contextRefCapDevStudioService = extruntime.NewToken[*devstudio.Service]("mod.svc.devstudio", "v2")
+)
+
+// SearchRefs implements contracts.ContextRefSearcher directly so bootstrap wiring stays zero-bloat.
+func (s *ContextRefSearchService) SearchRefs(ctx context.Context, req contracts.ContextRefSearchRequest) (*contracts.ContextRefSearchResponse, error) {
+	if s == nil {
+		return nil, fmt.Errorf("context ref search service unavailable")
+	}
+	clone := *s
+	if c := clone.Container; c != nil {
+		if clone.ToolRegistry == nil {
+			clone.ToolRegistry = c.Tools()
+		}
+		if clone.SearchRegistry == nil {
+			clone.SearchRegistry = c.Search()
+		}
+		if clone.KBSearch == nil {
+			clone.KBSearch, _ = extruntime.LookupOne(c, kb.CapSearchService)
+		}
+		if clone.KBVFS == nil {
+			clone.KBVFS, _ = extruntime.LookupOne(c, kb.CapVFSService)
+		}
+		if clone.Ontology == nil {
+			clone.Ontology, _ = extruntime.LookupOne(c, ontology.CapService)
+		}
+		if clone.Tables == nil {
+			clone.Tables, _ = extruntime.LookupOne(c, contextRefCapTablesStore)
+		}
+		if clone.DevStudio == nil {
+			clone.DevStudio, _ = extruntime.LookupOne(c, contextRefCapDevStudioService)
+		}
+	}
+	res, err := clone.Search(ctx, ContextRefSearchInput{
+		Query:             req.Query,
+		RawQuery:          req.RawQuery,
+		SpaceSlug:         req.SpaceSlug,
+		SpaceID:           req.SpaceID,
+		ChannelVisibility: req.ChannelVisibility,
+		Kinds:             req.Kinds,
+		Limit:             req.Limit,
+		Principal:         req.Principal,
+	})
+	if err != nil {
+		return nil, err
+	}
+	out := &contracts.ContextRefSearchResponse{
+		Query:             res.Query,
+		SpaceSlug:         res.SpaceSlug,
+		ChannelVisibility: res.ChannelVisibility,
+		VisibilityScope:   res.VisibilityScope,
+		VisibilityNotice:  res.VisibilityNotice,
+		CallerPrincipals:  res.CallerPrincipals,
+		Total:             res.Total,
+		Items:             make([]contracts.ContextRefItem, 0, len(res.Items)),
+	}
+	for _, it := range res.Items {
+		out.Items = append(out.Items, contracts.ContextRefItem{
+			ID:                     it.ID,
+			EntityID:               it.EntityID,
+			Kind:                   it.Kind,
+			Label:                  it.Label,
+			Title:                  it.Title,
+			URI:                    it.URI,
+			SpaceID:                it.SpaceID,
+			SpaceSlug:              it.SpaceSlug,
+			Snippet:                it.Snippet,
+			RestrictedFieldsMasked: it.RestrictedFieldsMasked,
+			Metadata:               it.Metadata,
+		})
+	}
+	return out, nil
 }
 
 // Search executes permission-first context reference search across enabled modules.
