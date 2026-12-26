@@ -40,6 +40,12 @@ func init() {
 			return http.StatusConflict, "CONFLICT"
 		case errors.Is(err, runtimeagent.ErrLeaseStale):
 			return http.StatusConflict, "ERR_LEASE_STALE"
+		case errors.Is(err, runtimeagent.ErrRunAlreadyTerminal):
+			return http.StatusConflict, "RUN_ALREADY_TERMINAL"
+		case errors.Is(err, runtimeagent.ErrClarifyForbidden):
+			return http.StatusForbidden, "FORBIDDEN"
+		case errors.Is(err, runtimeagent.ErrClarifyNotPending):
+			return http.StatusNotFound, "CLARIFY_NOT_PENDING"
 		case errors.Is(err, runtimeagent.ErrInvalid):
 			return http.StatusBadRequest, "INVALID_INPUT"
 		case errors.Is(err, memory.ErrGatewayRunLimitExceeded):
@@ -92,9 +98,17 @@ func (h *Handler) agentRooms() contracts.AgentProfileLookupBridge {
 
 var _ httpx.RouteRegistrar = (*Handler)(nil)
 
-func (h *Handler) RegisterRaw(r chi.Router, _ httpx.StreamingMounter) {
-	if h.HA != nil {
+func (h *Handler) RegisterRaw(r chi.Router, mountStreaming httpx.StreamingMounter) {
+	if mountStreaming != nil {
+		mountStreaming(http.MethodGet, "/api/v1/agent/runs/{run_id}/events", h.handleRunEventsSSE)
+	} else if r != nil {
+		r.Get("/api/v1/agent/runs/{run_id}/events", h.handleRunEventsSSE)
+	}
+	if h.HA != nil && r != nil {
 		r.Post(ha.InternalRunCancelPath, h.handleInternalClusterRunCancel)
+		r.Get(ha.InternalRunEventsPath, h.handleInternalClusterRunEvents)
+		r.Post(ha.InternalRunSteerPath, h.handleInternalClusterRunSteer)
+		r.Post(ha.InternalRunClarifyPath, h.handleInternalClusterRunClarify)
 	}
 }
 
@@ -605,6 +619,8 @@ func (h *Handler) RegisterHuma(api huma.API) {
 
 		return &SyncAgentRunOutput{Body: res}, nil
 	})
+
+	h.registerSteerClarifyHumaRoutes(api)
 }
 
 func (h *Handler) resolveAuthorizedSpace(ctx context.Context, spaceID, spaceSlug, perm string) (string, string, error) {

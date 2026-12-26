@@ -36,6 +36,8 @@ const (
 	EventRunRevoked      = "run_revoked"
 	EventUserRevoked     = "user_revoked"
 	EventRunCancel       = "run_cancel"
+	EventRunSteer        = "run_steer"
+	EventRunClarify      = "run_clarify"
 	EventApprovalDecided = "approval_decided"
 	EventBrandReloaded   = "brand_reloaded"
 	EventKillSwitch      = "kill_switch"

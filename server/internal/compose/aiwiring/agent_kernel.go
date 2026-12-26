@@ -34,9 +34,17 @@ type CoreAgentKernelConfig struct {
 // BuildCoreAgentKernel constructs the standalone Layer 1/2 RunnerRegistry and headless agent.Service
 // without importing pgxpool or any Layer 3 conversations module.
 func BuildCoreAgentKernel(cfg CoreAgentKernelConfig) (*agent.RunnerRegistry, *agent.Service) {
+	var (
+		previewer contracts.ApprovalImpactPreviewer
+		canceller contracts.PendingApprovalCanceller
+	)
+	if cfg.AIDeps != nil {
+		previewer = cfg.AIDeps.impactPreviewer()
+		canceller = NewPendingApprovalCanceller(cfg.AIDeps.ApprovalsSvc)
+	}
 	tierAHITL := func(hCtx context.Context, req contracts.HITLPermissionRequest) (contracts.HITLPermissionDecision, error) {
 		if cfg.AIDeps != nil {
-			if approver := BuildTierAHITLApprover(cfg.AIDeps.ApprovalsSvc, cfg.EventBus); approver != nil {
+			if approver := BuildTierAHITLApproverWithPreview(cfg.AIDeps.ApprovalsSvc, cfg.EventBus, previewer); approver != nil {
 				return approver(hCtx, req)
 			}
 		}
@@ -80,6 +88,8 @@ func BuildCoreAgentKernel(cfg CoreAgentKernelConfig) (*agent.RunnerRegistry, *ag
 		agent.WithOwnerNode(cfg.NodeID),
 		agent.WithEventBus(cfg.EventBus),
 		agent.WithRunnerRegistry(runnerReg),
+		agent.WithApprovalImpactPreviewer(previewer),
+		agent.WithPendingApprovalCanceller(canceller),
 	)
 	return runnerReg, agentSvc
 }

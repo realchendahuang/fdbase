@@ -18,6 +18,7 @@ import (
 	"github.com/fdbase/fdbase/server/internal/ext/registry"
 	extruntime "github.com/fdbase/fdbase/server/internal/ext/runtime"
 	"github.com/fdbase/fdbase/server/internal/modules/kb"
+	"github.com/fdbase/fdbase/server/internal/modules/ontology"
 	"github.com/fdbase/fdbase/server/internal/modules/refinery"
 	"github.com/fdbase/fdbase/server/internal/modules/tables"
 	"github.com/fdbase/fdbase/server/internal/platform/drivers"
@@ -35,6 +36,7 @@ type Deps struct {
 
 	ResolveDefaultOrgID        func(ctx context.Context) string
 	ResolveSpaceSlug           func(ctx context.Context, spaceID string) string
+	ResolveOntology            func() *ontology.Service
 	PublicChannelAttrsResolver compose.PublicChannelAttrsResolver
 
 	DataDir        string
@@ -156,7 +158,7 @@ func BuildUnifiedConversationRunner(deps *Deps) contracts.Runner {
 		return smart
 	}
 	reg := deps.RunnerRegistry
-	approver := BuildTierAHITLApprover(deps.ApprovalsSvc, deps.EventBus)
+	approver := BuildTierAHITLApproverWithPreview(deps.ApprovalsSvc, deps.EventBus, deps.impactPreviewer())
 	return contracts.RunnerFunc(func(ctx context.Context, req contracts.RunRequest, emit func(contracts.RunEvent)) (contracts.RunResult, error) {
 		if approver != nil && contracts.HITLApprovalFromContext(ctx) == nil {
 			ctx = contracts.WithHITLApproval(ctx, approver)

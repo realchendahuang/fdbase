@@ -360,6 +360,7 @@ func BootDaemon(ctx context.Context, cfg config.Config) (*Daemon, error) {
 	aiDeps := &aiwiring.Deps{
 		ResolveDefaultOrgID: resolveDefaultOrgID,
 		ResolveSpaceSlug:    resolveSpaceSlug,
+		ResolveOntology:     func() *ontology.Service { ont, _ := extruntime.LookupOne(cordisContainer, CapOntologyService); return ont },
 		DataDir: cfg.DataDir, GatewayStore: gwStore, GatewayClient: gwClient,
 		ExtRegistry: extRegistry, Container: cordisContainer, ToolRegistry: cordisContainer.Tools(), ApprovalsSvc: approvalSvc, EventBus: eventBus,
 	}

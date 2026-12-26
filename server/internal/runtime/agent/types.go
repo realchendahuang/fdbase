@@ -56,6 +56,7 @@ const (
 	RunEventToolUpdate    = contracts.RunEventToolUpdate
 	RunEventToolEnd       = contracts.RunEventToolEnd
 	RunEventStatus        = contracts.RunEventStatus
+	StreamEventStatus     = contracts.StreamEventStatus
 )
 
 // Sentinel errors shared with internal/ext/contracts and internal/modules/conversations.
@@ -68,54 +69,70 @@ var (
 	ErrLocalOnlyViolation = contracts.ErrLocalOnlyViolation
 	ErrHITLTimeout        = contracts.ErrHITLTimeout
 	ErrLeaseStale         = contracts.ErrLeaseStale
+	ErrRunAlreadyTerminal = contracts.ErrRunAlreadyTerminal
+	ErrClarifyNotPending  = contracts.ErrClarifyNotPending
+	ErrClarifyForbidden   = contracts.ErrClarifyForbidden
 )
 
 // Pure protocol type aliases re-exported from internal/ext/contracts.
 type (
-	AgentRunStatus           = contracts.AgentRunStatus
-	RunEventType             = contracts.RunEventType
-	RunEvent                 = contracts.RunEvent
-	RunResult                = contracts.RunResult
-	HITLPermissionRequest    = contracts.HITLPermissionRequest
-	HITLPermissionDecision   = contracts.HITLPermissionDecision
-	HITLApprovalFunc         = contracts.HITLApprovalFunc
-	RunnerCapabilities       = contracts.RunnerCapabilities
-	RuntimeInfo              = contracts.RuntimeInfo
-	RuntimeLister            = contracts.RuntimeLister
-	RemoteInstalledAgent     = contracts.RemoteInstalledAgent
-	RemoteLocalModel         = contracts.RemoteLocalModel
-	OnlineComputeNode        = contracts.OnlineComputeNode
-	RemoteDispatchRequest    = contracts.RemoteDispatchRequest
-	NodeDispatchBridge       = contracts.NodeDispatchBridge
-	ComputeNodeBridge        = contracts.ComputeNodeBridge
-	ToolDef                  = contracts.ToolDef
-	CallerIdentity           = contracts.CallerIdentity
-	ToolInvocation           = contracts.ToolInvocation
-	CitationRef              = contracts.CitationRef
-	ToolResult               = contracts.ToolResult
-	ToolExecutor             = contracts.ToolExecutor
-	AgentPolicy              = contracts.AgentPolicy
-	ContextManifest          = contracts.ContextManifest
-	SkillPrompt              = contracts.SkillPrompt
-	Conversation             = contracts.Conversation
-	Message                  = contracts.Message
-	AgentRun                 = contracts.AgentRun
-	Actor                    = contracts.Actor
-	AgentRunRequest          = contracts.AgentRunRequest
-	RunRequest               = contracts.RunRequest
-	PromptContext            = contracts.PromptContext
-	ContextProvider          = contracts.ContextProvider
-	ContextProviderFunc      = contracts.ContextProviderFunc
-	Runner                   = contracts.Runner
-	RunnerFunc               = contracts.RunnerFunc
-	ProbeResult              = contracts.ProbeResult
-	AgentRunner              = contracts.AgentRunner
-	ConversationSummaryStore = contracts.ConversationSummaryStore
-	CreateRunInput           = contracts.CreateRunInput
-	UpdateRunSyncInput       = contracts.UpdateRunSyncInput
-	ListRunsFilter           = contracts.ListRunsFilter
-	AbortedRunRef            = contracts.AbortedRunRef
-	KillSwitchResult         = contracts.KillSwitchResult
+	AgentRunStatus               = contracts.AgentRunStatus
+	RunEventType                 = contracts.RunEventType
+	RunEvent                     = contracts.RunEvent
+	RunResult                    = contracts.RunResult
+	HITLPermissionRequest        = contracts.HITLPermissionRequest
+	HITLPermissionDecision       = contracts.HITLPermissionDecision
+	HITLApprovalFunc             = contracts.HITLApprovalFunc
+	RunnerCapabilities           = contracts.RunnerCapabilities
+	RuntimeInfo                  = contracts.RuntimeInfo
+	RuntimeLister                = contracts.RuntimeLister
+	RemoteInstalledAgent         = contracts.RemoteInstalledAgent
+	RemoteLocalModel             = contracts.RemoteLocalModel
+	OnlineComputeNode            = contracts.OnlineComputeNode
+	RemoteDispatchRequest        = contracts.RemoteDispatchRequest
+	NodeDispatchBridge           = contracts.NodeDispatchBridge
+	ComputeNodeBridge            = contracts.ComputeNodeBridge
+	ToolDef                      = contracts.ToolDef
+	CallerIdentity               = contracts.CallerIdentity
+	ToolInvocation               = contracts.ToolInvocation
+	CitationRef                  = contracts.CitationRef
+	ToolResult                   = contracts.ToolResult
+	ToolExecutor                 = contracts.ToolExecutor
+	AgentPolicy                  = contracts.AgentPolicy
+	ContextManifest              = contracts.ContextManifest
+	SkillPrompt                  = contracts.SkillPrompt
+	Conversation                 = contracts.Conversation
+	Message                      = contracts.Message
+	AgentRun                     = contracts.AgentRun
+	Actor                        = contracts.Actor
+	AgentRunRequest              = contracts.AgentRunRequest
+	RunRequest                   = contracts.RunRequest
+	PromptContext                = contracts.PromptContext
+	ContextProvider              = contracts.ContextProvider
+	ContextProviderFunc          = contracts.ContextProviderFunc
+	Runner                       = contracts.Runner
+	RunnerFunc                   = contracts.RunnerFunc
+	ProbeResult                  = contracts.ProbeResult
+	AgentRunner                  = contracts.AgentRunner
+	ConversationSummaryStore     = contracts.ConversationSummaryStore
+	CreateRunInput               = contracts.CreateRunInput
+	UpdateRunSyncInput           = contracts.UpdateRunSyncInput
+	ListRunsFilter               = contracts.ListRunsFilter
+	AbortedRunRef                = contracts.AbortedRunRef
+	KillSwitchResult             = contracts.KillSwitchResult
+	AgentStreamEnvelope          = contracts.AgentStreamEnvelope
+	SteerRunRequest              = contracts.SteerRunRequest
+	SteerRunResponse             = contracts.SteerRunResponse
+	ClarifyQuestionOption        = contracts.ClarifyQuestionOption
+	ClarifyQuestionItem          = contracts.ClarifyQuestionItem
+	ClarifyQuestion              = contracts.ClarifyQuestion
+	ClarifyAnswerRequest         = contracts.ClarifyAnswerRequest
+	ClarifyAnswerResponse        = contracts.ClarifyAnswerResponse
+	FieldDiffPreview             = contracts.FieldDiffPreview
+	ActionImpactPreview          = contracts.ActionImpactPreview
+	ApprovalImpactPreviewRequest = contracts.ApprovalImpactPreviewRequest
+	ApprovalImpactPreviewer      = contracts.ApprovalImpactPreviewer
+	PendingApprovalCanceller     = contracts.PendingApprovalCanceller
 )
 
 // WithHITLApproval attaches a HITLApprovalFunc callback to ctx.
