@@ -444,8 +444,17 @@ func (s *LifecycleStore) PlanWithSpec(ctx context.Context, in PlanInput) (*Trans
 		curOnt, _ = s.loadActiveBaseOntology(ctx, s.pool, strings.TrimSpace(in.OrgID), strings.TrimSpace(in.SpaceID), slug, hintNS)
 	}
 
-	plan := PlanTransitionWithOntology(curBundle, incomingVersion, normDefaults, tenantPatch, effSpec.Assets.Summary(), curOnt, incOnt)
+	var curSpec *Spec
+	if curBundle != nil && s.pool != nil {
+		curSpec = s.loadActiveSpec(ctx, s.pool, strings.TrimSpace(in.OrgID), slug)
+	}
+
+	plan := PlanTransitionWithDeclarativeAssets(curBundle, incomingVersion, normDefaults, tenantPatch, effSpec.EffectiveAssetsSummary(), curOnt, incOnt, curSpec, &effSpec)
 	plan.Slug = slug
+
+	if inspector, ok := s.getMaterializer().(ComponentStatusInspector); ok && inspector != nil {
+		plan.ComponentStatuses = inspector.InspectComponentStatuses(ctx, effSpec)
+	}
 
 	if txMat, ok := s.getMaterializer().(TransactionalAssetMaterializer); ok && txMat != nil && s.pool != nil {
 		ledgerEntries, lErr := listAssetLedgerQuery(ctx, s.pool, strings.TrimSpace(in.OrgID), slug)
@@ -594,9 +603,15 @@ func (s *LifecycleStore) InstallOrUpgrade(ctx context.Context, in InstallInput) 
 	}
 	priorLedger := indexLedgerMap(priorEntries)
 
+	var curSpec *Spec
+	if curBundle != nil {
+		curSpec = s.loadActiveSpec(ctx, tx, orgID, slug)
+	}
+
 	// 3. Stage declarative asset materialization with LIFO rollback journal & deferred UI commit.
 	var matReport *MaterializeReport
-	if mat := s.getMaterializer(); mat != nil && len(in.ArchiveFiles) > 0 {
+	hasDeclarativeSpecs := len(effSpec.Channels) > 0 || len(effSpec.KBDocs) > 0 || len(effSpec.ResidentAgents) > 0
+	if mat := s.getMaterializer(); mat != nil && (len(in.ArchiveFiles) > 0 || hasDeclarativeSpecs) {
 		matReq := MaterializeRequest{
 			OrgID:               orgID,
 			SpaceID:             spaceID,
@@ -628,11 +643,12 @@ func (s *LifecycleStore) InstallOrUpgrade(ctx context.Context, in InstallInput) 
 		}
 	}
 
-	plan := PlanTransitionWithOntology(curBundle, version, normDefaults, tenantPatch, effSpec.Assets.Summary(), curOnt, incOnt)
+	plan := PlanTransitionWithDeclarativeAssets(curBundle, version, normDefaults, tenantPatch, effSpec.EffectiveAssetsSummary(), curOnt, incOnt, curSpec, &effSpec)
 	plan.Slug = slug
 	if matReport != nil {
 		plan.AssetDrifts = matReport.AssetDrifts
 		plan.SecretReadiness = matReport.SecretReadiness
+		plan.ComponentStatuses = matReport.ComponentStatuses
 	}
 
 	bundle, err := s.overlayStore.InstallOrUpgradeBundleTx(ctx, tx, overlay.BundleUpsertInput{

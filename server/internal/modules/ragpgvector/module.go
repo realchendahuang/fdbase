@@ -65,6 +65,10 @@ type Module struct {
 
 // NewModule constructs the optional ext-rag-pgvector module.
 func NewModule(cfg Config) *Module {
+	store := NewStoreWithPools(cfg.Pool, cfg.DirectPool, cfg.Admission)
+	if cfg.EventBus != nil {
+		store.SetEventBus(cfg.EventBus)
+	}
 	return &Module{
 		pool:       cfg.Pool,
 		directPool: cfg.DirectPool,
@@ -72,7 +76,7 @@ func NewModule(cfg Config) *Module {
 		admission:  cfg.Admission,
 		blobStore:  cfg.BlobStore,
 		embedder:   cfg.Embedder,
-		store:      NewStoreWithPools(cfg.Pool, cfg.DirectPool, cfg.Admission),
+		store:      store,
 	}
 }
 
@@ -141,6 +145,12 @@ func (m *Module) Manifest() *extsdk.ManifestV2 {
 				"vfs.entry.moved",
 				extsdk.EventResourceUpserted,
 				extsdk.EventResourceDeleted,
+				extsdk.EventKBDocPublished,
+				extsdk.EventKBDocDeprecated,
+				extsdk.EventKBDocACLChanged,
+			},
+			Emits: []string{
+				extsdk.EventKBGapDetected,
 			},
 		},
 		Permissions: extsdk.Permissions{
@@ -178,6 +188,9 @@ func (m *Module) Start(_ context.Context) error {
 			"vfs.entry.moved",
 			extsdk.EventResourceUpserted,
 			extsdk.EventResourceDeleted,
+			extsdk.EventKBDocPublished,
+			extsdk.EventKBDocDeprecated,
+			extsdk.EventKBDocACLChanged,
 		}
 		subs := make([]drivers.Subscription, 0, len(patterns))
 		for _, evtType := range patterns {
@@ -292,8 +305,68 @@ func (m *Module) OnEvent(ctx context.Context, evt *extsdk.DomainEvent) error {
 		return m.handleResourceUpserted(ctx, evt, spaceID)
 	case extsdk.EventResourceDeleted:
 		return m.handleResourceDeleted(ctx, evt, spaceID)
+	case extsdk.EventKBDocPublished:
+		return m.handleKBDocPublished(ctx, evt, spaceID)
+	case extsdk.EventKBDocDeprecated:
+		return m.handleKBDocDeprecated(ctx, evt, spaceID)
+	case extsdk.EventKBDocACLChanged:
+		return m.handleKBDocACLChanged(ctx, evt, spaceID)
 	}
 	return nil
+}
+
+func (m *Module) handleKBDocPublished(ctx context.Context, evt *extsdk.DomainEvent, spaceID string) error {
+	var payload extsdk.KBDocPublishedPayload
+	if len(evt.Data) > 0 {
+		_ = json.Unmarshal(evt.Data, &payload)
+	}
+	uris := collectKBDocURIs(evt, payload.SpaceSlug, payload.FileID, payload.DocURI, payload.RelPath)
+	pubAt := time.Now().UTC()
+	if !evt.OccurredAt.IsZero() {
+		pubAt = evt.OccurredAt.UTC()
+	}
+	_, err := m.store.UpdateLifecycleByDoc(ctx, spaceID, payload.FileID, payload.RelPath, uris, "published", AuthorityScoreStandard, &pubAt)
+	return err
+}
+
+func (m *Module) handleKBDocDeprecated(ctx context.Context, evt *extsdk.DomainEvent, spaceID string) error {
+	var payload extsdk.KBDocDeprecatedPayload
+	if len(evt.Data) > 0 {
+		_ = json.Unmarshal(evt.Data, &payload)
+	}
+	uris := collectKBDocURIs(evt, payload.SpaceSlug, payload.FileID, payload.DocURI, "")
+	_, err := m.store.UpdateLifecycleByDoc(ctx, spaceID, payload.FileID, "", uris, "deprecated", AuthorityScoreDeprecated, nil)
+	return err
+}
+
+func (m *Module) handleKBDocACLChanged(ctx context.Context, evt *extsdk.DomainEvent, spaceID string) error {
+	var payload extsdk.KBDocACLChangedPayload
+	if len(evt.Data) > 0 {
+		_ = json.Unmarshal(evt.Data, &payload)
+	}
+	uris := collectKBDocURIs(evt, payload.SpaceSlug, payload.FileID, payload.DocURI, "")
+	_, err := m.store.UpdateAllowedPrincipalsByDoc(ctx, spaceID, payload.FileID, "", uris, payload.AllowedPrincipals)
+	return err
+}
+
+func collectKBDocURIs(evt *extsdk.DomainEvent, spaceSlug, fileID, docURI, relPath string) []string {
+	var raw []string
+	if evt != nil {
+		raw = append(raw, evt.SubjectURI, evt.Subject)
+	}
+	raw = append(raw, docURI)
+	slug := strings.TrimSpace(spaceSlug)
+	fid := strings.TrimSpace(fileID)
+	rp := strings.TrimLeft(strings.TrimSpace(relPath), "/")
+	if slug != "" {
+		if fid != "" {
+			raw = append(raw, fmt.Sprintf("fdb://%s/vfs/file/%s", slug, fid))
+		}
+		if rp != "" {
+			raw = append(raw, fmt.Sprintf("fdb://%s/vfs/file/%s", slug, rp))
+		}
+	}
+	return normalizeStringList(raw)
 }
 
 func (m *Module) handleResourceUpserted(ctx context.Context, evt *extsdk.DomainEvent, spaceID string) error {
@@ -356,16 +429,17 @@ func (m *Module) handleResourceUpserted(ctx context.Context, evt *extsdk.DomainE
 	chunks := make([]contracts.ChunkRecord, 0, len(sections))
 	for i, sec := range sections {
 		rec := contracts.ChunkRecord{
-			SpaceID:          spaceID,
-			SourceProvider:   provider,
-			SourceKind:       "doc",
-			SourceURI:        uri,
-			SourceRev:        strings.TrimSpace(payload.ExternalRev),
-			ChunkIndex:       i,
-			ParentChunkIndex: -1,
-			BlockType:        "paragraph",
-			HeadingPath:      sec.headingPath,
-			Content:          sec.content,
+			SpaceID:           spaceID,
+			SourceProvider:    provider,
+			SourceKind:        "doc",
+			SourceURI:         uri,
+			SourceRev:         strings.TrimSpace(payload.ExternalRev),
+			ChunkIndex:        i,
+			ParentChunkIndex:  -1,
+			BlockType:         "paragraph",
+			HeadingPath:       sec.headingPath,
+			Content:           sec.content,
+			AllowedPrincipals: allowedPrincipals,
 			AnchorMeta: map[string]any{
 				"title":              strings.TrimSpace(payload.Title),
 				"rel_path":           strings.TrimSpace(payload.RelPath),

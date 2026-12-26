@@ -119,15 +119,21 @@ func (s *LifecycleStore) Rollback(ctx context.Context, orgID, spaceID, slug stri
 	priorLedger := indexLedgerMap(priorEntries)
 
 	var (
-		matReport *MaterializeReport
-		curOnt    *extsdk.OntologySchema
-		targetOnt *extsdk.OntologySchema
+		matReport  *MaterializeReport
+		curOnt     *extsdk.OntologySchema
+		targetOnt  *extsdk.OntologySchema
+		curSpec    *Spec
+		targetSpec *Spec
 	)
+	if curBundle != nil {
+		curSpec = s.loadActiveSpec(ctx, tx, orgNorm, slug)
+	}
 	if target.BlobKey != "" {
-		extracted, targetSpec, _, lErr := s.loadArchivedRelease(ctx, target.BlobKey)
+		extracted, loadedTargetSpec, _, lErr := s.loadArchivedRelease(ctx, target.BlobKey)
 		if lErr != nil {
 			return nil, lErr
 		}
+		targetSpec = loadedTargetSpec
 		targetOnt, _, _ = ResolveArchiveOntology(extracted, targetSpec)
 		if curBundle != nil {
 			hintNS := ""
@@ -189,10 +195,21 @@ func (s *LifecycleStore) Rollback(ctx context.Context, orgID, spaceID, slug stri
 			}
 		}
 	}
+	if targetSpec == nil {
+		targetSpec = specFromManifestMap(target.Manifest)
+	}
 
-	plan := PlanTransitionWithOntology(curBundle, target.Version, target.Defaults, tenantPatch, assetsFromMap(target.Assets).Summary(), curOnt, targetOnt)
+	targetSummary := assetsFromMap(target.Assets).Summary()
+	if targetSpec != nil {
+		targetSummary = targetSpec.EffectiveAssetsSummary()
+	}
+	plan := PlanTransitionWithDeclarativeAssets(curBundle, target.Version, target.Defaults, tenantPatch, targetSummary, curOnt, targetOnt, curSpec, targetSpec)
 	plan.Action = ActionRollback
 	plan.Slug = slug
+	if matReport != nil {
+		plan.AssetDrifts = matReport.AssetDrifts
+		plan.ComponentStatuses = matReport.ComponentStatuses
+	}
 
 	bundle, err := s.overlayStore.InstallOrUpgradeBundleTx(ctx, tx, overlay.BundleUpsertInput{
 		Slug:         slug,
@@ -374,7 +391,8 @@ func (s *LifecycleStore) Uninstall(ctx context.Context, orgID, slug string, purg
 		if txMat, ok := s.getMaterializer().(TransactionalAssetMaterializer); ok && txMat != nil {
 			if err := txMat.DeactivateBundleAssets(ctx, orgNorm, slug, ledgerEntries); err == nil {
 				for _, e := range ledgerEntries {
-					if e.AssetKind == AssetKindWorkflow || e.AssetKind == AssetKindSkill {
+					switch e.AssetKind {
+					case AssetKindWorkflow, AssetKindSkill, AssetKindChannel, AssetKindKBDoc, AssetKindResidentAgent:
 						deactivated++
 					}
 				}
@@ -511,11 +529,45 @@ func computeRemovedRollbackEntries(prior, target []AssetLedgerEntry) []AssetLedg
 	}
 	var removed []AssetLedgerEntry
 	for _, p := range prior {
-		if (p.AssetKind == AssetKindWorkflow || p.AssetKind == AssetKindSkill) && !targetSet[p.LedgerKey()] {
-			removed = append(removed, p)
+		switch p.AssetKind {
+		case AssetKindWorkflow, AssetKindSkill, AssetKindChannel, AssetKindKBDoc, AssetKindResidentAgent:
+			if !targetSet[p.LedgerKey()] {
+				removed = append(removed, p)
+			}
 		}
 	}
 	return removed
+}
+
+func (s *LifecycleStore) loadActiveSpec(ctx context.Context, q releaseQueryer, orgID, slug string) *Spec {
+	if s == nil || q == nil {
+		return nil
+	}
+	rels, err := listReleasesForOrgQuery(ctx, q, orgID, slug)
+	if err != nil || len(rels) == 0 || rels[0].Action == ActionUninstall {
+		return nil
+	}
+	if rels[0].BlobKey != "" {
+		if _, spec, _, lErr := s.loadArchivedRelease(ctx, rels[0].BlobKey); lErr == nil && spec != nil {
+			return spec
+		}
+	}
+	return specFromManifestMap(rels[0].Manifest)
+}
+
+func specFromManifestMap(m map[string]any) *Spec {
+	if len(m) == 0 {
+		return nil
+	}
+	b, err := json.Marshal(m)
+	if err != nil {
+		return nil
+	}
+	var sp Spec
+	if err := json.Unmarshal(b, &sp); err != nil {
+		return nil
+	}
+	return &sp
 }
 
 func buildEffectiveSpec(

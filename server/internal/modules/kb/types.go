@@ -388,31 +388,39 @@ type SheetPreview struct {
 
 // SearchInput configures permission-first dual-track FTS or RRF hybrid search.
 type SearchInput struct {
-	AllowedSpaceIDs   []string  `json:"allowed_space_ids"`
-	AllowedPrincipals []string  `json:"allowed_principals,omitempty"`
-	Query             string    `json:"query"`
-	SourceProviders   []string  `json:"source_providers,omitempty"`
-	SourceKinds       []string  `json:"source_kinds,omitempty"`
-	QueryEmbedding    []float32 `json:"query_embedding,omitempty"`
-	EmbeddingModel    string    `json:"embedding_model,omitempty"`
-	EmbeddingDim      int       `json:"embedding_dim,omitempty"`
-	TopK              int       `json:"top_k,omitempty"`
-	CandidateLimit    int       `json:"candidate_limit,omitempty"`
-	RRFK              int       `json:"rrf_k,omitempty"`
-	EfSearch          int       `json:"ef_search,omitempty"`
+	AllowedSpaceIDs          []string  `json:"allowed_space_ids"`
+	AllowedPrincipals        []string  `json:"allowed_principals,omitempty"`
+	CallerPrincipals         []string  `json:"caller_principals,omitempty"`
+	LifecycleStatuses        []string  `json:"lifecycle_statuses,omitempty"`
+	ExpandParent             bool      `json:"expand_parent,omitempty"`
+	ExcludeHighInjectionRisk bool      `json:"exclude_high_injection_risk,omitempty"`
+	Query                    string    `json:"query"`
+	SourceProviders          []string  `json:"source_providers,omitempty"`
+	SourceKinds              []string  `json:"source_kinds,omitempty"`
+	QueryEmbedding           []float32 `json:"query_embedding,omitempty"`
+	EmbeddingModel           string    `json:"embedding_model,omitempty"`
+	EmbeddingDim             int       `json:"embedding_dim,omitempty"`
+	TopK                     int       `json:"top_k,omitempty"`
+	CandidateLimit           int       `json:"candidate_limit,omitempty"`
+	RRFK                     int       `json:"rrf_k,omitempty"`
+	EfSearch                 int       `json:"ef_search,omitempty"`
 }
 
 // SearchHit represents one ranked chunk returned by SearchService.Search.
 type SearchHit struct {
-	ChunkID        string         `json:"chunk_id"`
-	SpaceID        string         `json:"space_id"`
-	SourceProvider string         `json:"source_provider"`
-	SourceKind     string         `json:"source_kind"`
-	SourceURI      string         `json:"source_uri"`
-	SourceRev      string         `json:"source_rev"`
-	ChunkIndex     int            `json:"chunk_index"`
-	HeadingPath    string         `json:"heading_path"`
-	Snippet        string         `json:"snippet"`
-	AnchorMeta     map[string]any `json:"anchor_meta"`
-	Score          float64        `json:"score"`
+	ChunkID         string         `json:"chunk_id"`
+	SpaceID         string         `json:"space_id"`
+	SourceProvider  string         `json:"source_provider"`
+	SourceKind      string         `json:"source_kind"`
+	SourceURI       string         `json:"source_uri"`
+	SourceRev       string         `json:"source_rev"`
+	ChunkIndex      int            `json:"chunk_index"`
+	HeadingPath     string         `json:"heading_path"`
+	Snippet         string         `json:"snippet"`
+	ParentContent   string         `json:"parent_content,omitempty"`
+	LifecycleStatus string         `json:"lifecycle_status,omitempty"`
+	AuthorityScore  float64        `json:"authority_score,omitempty"`
+	InjectionRisk   string         `json:"injection_risk,omitempty"`
+	AnchorMeta      map[string]any `json:"anchor_meta"`
+	Score           float64        `json:"score"`
 }

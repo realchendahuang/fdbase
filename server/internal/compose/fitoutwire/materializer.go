@@ -32,18 +32,22 @@ import (
 // bundles into live spaces, tables, workflows, skills, KB documents, VFS templates,
 // controlled demo seeds, and Tone IR UI slots.
 type Deps struct {
-	Store       storage.Store
-	Tables      *tables.Store
-	Workflows   *workflows.Service
-	DevStudio   *devstudio.Service
-	Ontology    *ontology.Service
-	KBVFS       *kb.VFSService
-	Container   *extruntime.Container
-	ExtRegistry *registry.Registry
-	SecretProbe func(ctx context.Context, orgID, spaceID, key, scope string) bool
+	Store            storage.Store
+	Tables           *tables.Store
+	Workflows        *workflows.Service
+	DevStudio        *devstudio.Service
+	Ontology         *ontology.Service
+	KBVFS            *kb.VFSService
+	Container        *extruntime.Container
+	ExtRegistry      *registry.Registry
+	SecretProbe      func(ctx context.Context, orgID, spaceID, key, scope string) bool
+	ChannelSPI       fitout.ChannelMaterializerSPI
+	KBDocSPI         fitout.KBDocMaterializerSPI
+	ResidentAgentSPI fitout.ResidentAgentMaterializerSPI
 }
 
-// Materializer implements fitout.TransactionalAssetMaterializer and fitout.FitoutUICleaner.
+// Materializer implements fitout.TransactionalAssetMaterializer, fitout.FitoutUICleaner,
+// and fitout.ComponentStatusInspector.
 type Materializer struct {
 	deps Deps
 
@@ -58,6 +62,7 @@ var (
 	_ fitout.AssetMaterializer              = (*Materializer)(nil)
 	_ fitout.TransactionalAssetMaterializer = (*Materializer)(nil)
 	_ fitout.FitoutUICleaner                = (*Materializer)(nil)
+	_ fitout.ComponentStatusInspector       = (*Materializer)(nil)
 )
 
 // NewMaterializer constructs a real declarative Fit-Out asset materializer.
@@ -302,6 +307,19 @@ func (m *Materializer) MaterializeStaged(ctx context.Context, req fitout.Materia
 
 	// 8. Materialize controlled demo_seeds inside audited approved execution context (zero lock stripping).
 	if err := m.materializeDemoSeedsStaged(ctx, req, defaultSpace, spaceMap, files, &report.DemoSeeds, &ledger, journal); err != nil {
+		return abortWithRollback(err)
+	}
+
+	// 8b. Materialize declarative resident_agents, channels, and kb_docs via optional L2 SPIs
+	//     (idempotent, LIFO rollback-protected, L5 drift-preserving, and gracefully degrading
+	//     when optional sidecars such as workspace-hub-chat are absent).
+	if err := m.materializeResidentAgentsStaged(ctx, req, defaultSpace, spaceMap, &report.ResidentAgents, &report.AssetDrifts, &report.ComponentStatuses, &ledger, journal); err != nil {
+		return abortWithRollback(err)
+	}
+	if err := m.materializeChannelsStaged(ctx, req, defaultSpace, spaceMap, &report.Channels, &report.AssetDrifts, &report.ComponentStatuses, &ledger, journal); err != nil {
+		return abortWithRollback(err)
+	}
+	if err := m.materializeKBDocsStaged(ctx, req, defaultSpace, spaceMap, files, &report.KBDocs, &report.AssetDrifts, &report.ComponentStatuses, &ledger, journal); err != nil {
 		return abortWithRollback(err)
 	}
 

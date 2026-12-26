@@ -124,11 +124,17 @@ func (s *SearchService) Search(ctx context.Context, in SearchInput) ([]SearchHit
 	if len(allowedSpaces) == 0 {
 		return []SearchHit{}, nil
 	}
-	filterPrincipals := in.AllowedPrincipals != nil
-	allowedPrincipals := normalizeStringList(in.AllowedPrincipals)
+	rawPrincipals := in.CallerPrincipals
+	filterPrincipals := rawPrincipals != nil
+	if !filterPrincipals {
+		rawPrincipals = in.AllowedPrincipals
+		filterPrincipals = rawPrincipals != nil
+	}
+	allowedPrincipals := normalizeStringList(rawPrincipals)
 	if filterPrincipals && len(allowedPrincipals) == 0 {
 		return []SearchHit{}, nil
 	}
+	lifecycleStatuses := normalizeStringList(in.LifecycleStatuses)
 
 	topK := in.TopK
 	if topK <= 0 {
@@ -140,18 +146,22 @@ func (s *SearchService) Search(ctx context.Context, in SearchInput) ([]SearchHit
 
 	if ci := s.resolveChunkIndex(); ci != nil {
 		rawHits, err := ci.Search(ctx, contracts.ChunkSearchQuery{
-			AllowedSpaceIDs:   allowedSpaces,
-			AllowedPrincipals: allowedPrincipals,
-			SourceProviders:   in.SourceProviders,
-			SourceKinds:       in.SourceKinds,
-			Query:             in.Query,
-			QueryEmbedding:    in.QueryEmbedding,
-			EmbeddingModel:    in.EmbeddingModel,
-			EmbeddingDim:      in.EmbeddingDim,
-			TopK:              topK,
-			CandidateLimit:    in.CandidateLimit,
-			RRFK:              in.RRFK,
-			EfSearch:          in.EfSearch,
+			AllowedSpaceIDs:          allowedSpaces,
+			AllowedPrincipals:        allowedPrincipals,
+			CallerPrincipals:         allowedPrincipals,
+			LifecycleStatuses:        lifecycleStatuses,
+			ExpandParent:             in.ExpandParent,
+			ExcludeHighInjectionRisk: in.ExcludeHighInjectionRisk,
+			SourceProviders:          in.SourceProviders,
+			SourceKinds:              in.SourceKinds,
+			Query:                    in.Query,
+			QueryEmbedding:           in.QueryEmbedding,
+			EmbeddingModel:           in.EmbeddingModel,
+			EmbeddingDim:             in.EmbeddingDim,
+			TopK:                     topK,
+			CandidateLimit:           in.CandidateLimit,
+			RRFK:                     in.RRFK,
+			EfSearch:                 in.EfSearch,
 		})
 		if err != nil {
 			return nil, err
@@ -169,25 +179,29 @@ func (s *SearchService) Search(ctx context.Context, in SearchInput) ([]SearchHit
 				anchor = make(map[string]any)
 			}
 			hits = append(hits, SearchHit{
-				ChunkID:        h.ID,
-				SpaceID:        h.SpaceID,
-				SourceProvider: h.SourceProvider,
-				SourceKind:     h.SourceKind,
-				SourceURI:      h.SourceURI,
-				SourceRev:      h.SourceRev,
-				ChunkIndex:     h.ChunkIndex,
-				HeadingPath:    h.HeadingPath,
-				Snippet:        buildSnippet(h.Content, in.Query, defaultSnippetMaxRunes),
-				AnchorMeta:     anchor,
-				Score:          h.Score,
+				ChunkID:         h.ID,
+				SpaceID:         h.SpaceID,
+				SourceProvider:  h.SourceProvider,
+				SourceKind:      h.SourceKind,
+				SourceURI:       h.SourceURI,
+				SourceRev:       h.SourceRev,
+				ChunkIndex:      h.ChunkIndex,
+				HeadingPath:     h.HeadingPath,
+				Snippet:         buildSnippet(h.Content, in.Query, defaultSnippetMaxRunes),
+				ParentContent:   h.ParentContent,
+				LifecycleStatus: h.LifecycleStatus,
+				AuthorityScore:  h.AuthorityScore,
+				InjectionRisk:   h.InjectionRisk,
+				AnchorMeta:      anchor,
+				Score:           h.Score,
 			})
 		}
 		return hits, nil
 	}
 
 	// Native VFS fallback when RAG plugin is absent/disabled: search active space_files by rel_path
-	// with SQL-level allowed_principals pushdown via space_file_fts GIN index.
-	return s.searchNativeSpaceFiles(ctx, allowedSpaces, allowedPrincipals, filterPrincipals, normalizeStringList(in.SourceProviders), in.Query, topK)
+	// with SQL-level allowed_principals and lifecycle_status pushdown via space_file_fts GIN index.
+	return s.searchNativeSpaceFiles(ctx, allowedSpaces, allowedPrincipals, filterPrincipals, lifecycleStatuses, normalizeStringList(in.SourceProviders), in.Query, topK)
 }
 
 // FilterChunkHitsForPrincipals filters raw ChunkIndexStore hits against space_file_fts.allowed_principals,
@@ -456,6 +470,7 @@ func (s *SearchService) searchNativeSpaceFiles(
 	allowedSpaces []string,
 	allowedPrincipals []string,
 	filterPrincipals bool,
+	lifecycleStatuses []string,
 	providers []string,
 	query string,
 	topK int,
@@ -484,10 +499,17 @@ func (s *SearchService) searchNativeSpaceFiles(
 		rows pgx.Rows
 		err  error
 	)
-	if filterPrincipals && s.hasSpaceFileFTSTable(ctx) {
+	if s.hasSpaceFileFTSTable(ctx) {
+		effectivePrincipals := allowedPrincipals
+		if !filterPrincipals {
+			effectivePrincipals = make([]string, 0, len(allowedSpaces))
+			for _, sid := range allowedSpaces {
+				effectivePrincipals = append(effectivePrincipals, "space:"+sid)
+			}
+		}
 		rows, err = s.pool.Query(ctx, `
 			SELECT sf.id::text, sf.space_id::text, sp.slug, sf.rel_path, COALESCE(sf.sha256, ''),
-			       COALESCE(fts.excerpt, '')
+			       COALESCE(fts.excerpt, ''), COALESCE(fts.lifecycle_status, 'published')
 			FROM space_files sf
 			JOIN spaces sp ON sp.id = sf.space_id
 			LEFT JOIN space_file_fts fts ON fts.file_id = sf.id
@@ -498,6 +520,12 @@ func (s *SearchService) searchNativeSpaceFiles(
 			      OR COALESCE(fts.title, '') ILIKE '%' || $2 || '%'
 			      OR COALESCE(fts.excerpt, '') ILIKE '%' || $2 || '%'
 			      OR (fts.search_tokens IS NOT NULL AND fts.search_tokens @@ plainto_tsquery('simple', $2))
+			  )
+			  AND (
+			      CASE
+			          WHEN cardinality($4::text[]) > 0 THEN COALESCE(fts.lifecycle_status, 'published') = ANY($4::text[])
+			          ELSE COALESCE(fts.lifecycle_status, 'published') NOT IN ('deprecated', 'archived')
+			      END
 			  )
 			  AND (
 			      CASE
@@ -517,11 +545,11 @@ func (s *SearchService) searchNativeSpaceFiles(
 			      END
 			  )
 			ORDER BY sf.updated_at DESC
-			LIMIT $4
-		`, allowedSpaces, q, allowedPrincipals, topK)
+			LIMIT $5
+		`, allowedSpaces, q, effectivePrincipals, lifecycleStatuses, topK)
 	} else {
 		rows, err = s.pool.Query(ctx, `
-			SELECT sf.id::text, sf.space_id::text, sp.slug, sf.rel_path, COALESCE(sf.sha256, ''), ''
+			SELECT sf.id::text, sf.space_id::text, sp.slug, sf.rel_path, COALESCE(sf.sha256, ''), '', 'published'
 			FROM space_files sf
 			JOIN spaces sp ON sp.id = sf.space_id
 			WHERE sf.space_id = ANY($1::uuid[])
@@ -538,8 +566,8 @@ func (s *SearchService) searchNativeSpaceFiles(
 
 	hits := make([]SearchHit, 0)
 	for rows.Next() {
-		var fileID, spaceID, spaceSlug, relPath, sha, excerpt string
-		if err := rows.Scan(&fileID, &spaceID, &spaceSlug, &relPath, &sha, &excerpt); err != nil {
+		var fileID, spaceID, spaceSlug, relPath, sha, excerpt, lifecycleStatus string
+		if err := rows.Scan(&fileID, &spaceID, &spaceSlug, &relPath, &sha, &excerpt, &lifecycleStatus); err != nil {
 			return nil, fmt.Errorf("kb: scan native space_files hit: %w", err)
 		}
 		snippet := relPath
@@ -547,15 +575,16 @@ func (s *SearchService) searchNativeSpaceFiles(
 			snippet = buildSnippet(excerpt, q, defaultSnippetMaxRunes)
 		}
 		hits = append(hits, SearchHit{
-			ChunkID:        fileID,
-			SpaceID:        spaceID,
-			SourceProvider: SourceProviderVFS,
-			SourceKind:     SourceKindFile,
-			SourceURI:      BuildFileSourceURI(spaceSlug, fileID),
-			SourceRev:      sha,
-			ChunkIndex:     0,
-			HeadingPath:    relPath,
-			Snippet:        snippet,
+			ChunkID:         fileID,
+			SpaceID:         spaceID,
+			SourceProvider:  SourceProviderVFS,
+			SourceKind:      SourceKindFile,
+			SourceURI:       BuildFileSourceURI(spaceSlug, fileID),
+			SourceRev:       sha,
+			ChunkIndex:      0,
+			HeadingPath:     relPath,
+			Snippet:         snippet,
+			LifecycleStatus: lifecycleStatus,
 			AnchorMeta: map[string]any{
 				"file_id":  fileID,
 				"rel_path": relPath,
