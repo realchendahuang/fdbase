@@ -10,8 +10,14 @@ import {
   type ReactNode,
 } from "react";
 
-import { getHostSDKFacade, type HostSDKFacade } from "@/shell/plugin-host-facade";
-import type { TrustedEsmLoadResult, TrustedEsmPluginModule } from "@/shell/trusted-esm-loader";
+import { IFRAME_SANDBOX_ATTR, validateIframeEntryUrl } from "@/shell/iframe-security";
+import { HOST_SDK_VERSION, getHostSDKFacade, type HostSDKFacade } from "@/shell/plugin-host-facade";
+import {
+  checkHostSdkCompatibility,
+  type TrustedEsmLoadResult,
+  type TrustedEsmPluginModule,
+  type TrustedEsmSignerTrust,
+} from "@/shell/trusted-esm-loader";
 
 export interface TrustedEsmMountProps {
   readonly pluginId: string;
@@ -25,6 +31,10 @@ export interface TrustedEsmMountProps {
 export interface TrustedEsmMountBoundaryProps {
   readonly loadResult?: TrustedEsmLoadResult | null;
   readonly pluginId: string;
+  readonly signerTrust?: TrustedEsmSignerTrust;
+  readonly hostSdkRange?: string;
+  readonly iframeFallbackUrl?: string;
+  readonly allowedFallbackOrigins?: ReadonlyArray<string>;
   readonly mountProps?: Omit<TrustedEsmMountProps, "pluginId">;
   readonly hostFacade?: HostSDKFacade;
   readonly fallback?: ReactNode;
@@ -192,13 +202,106 @@ export class TrustedEsmMountBoundary extends Component<
     this.setState({ hasError: true });
   };
 
+  private renderDegradedFallback(reason: string, detail: string) {
+    const {
+      pluginId,
+      iframeFallbackUrl,
+      allowedFallbackOrigins,
+      mountProps,
+      hostFacade,
+      fallback,
+    } = this.props;
+    const facade = hostFacade ?? getHostSDKFacade();
+    try {
+      facade.events.emit("trusted_esm:fallback", {
+        pluginId,
+        reason,
+        detail,
+        slotId: mountProps?.slotId,
+      });
+    } catch {
+      // Never let telemetry listeners disrupt fallback rendering.
+    }
+    if (fallback !== undefined) {
+      return fallback;
+    }
+    if (iframeFallbackUrl) {
+      const safeUrl = validateIframeEntryUrl(iframeFallbackUrl, allowedFallbackOrigins ?? []);
+      if (safeUrl) {
+        return (
+          <iframe
+            data-trusted-esm-fallback="sandboxed_iframe"
+            data-trusted-esm-plugin={pluginId}
+            title={pluginId}
+            src={safeUrl}
+            sandbox={IFRAME_SANDBOX_ATTR}
+            className="h-full min-h-[240px] w-full border-0"
+          />
+        );
+      }
+    }
+    const degradedTitle = (mountProps?.locale ?? "").toLowerCase().startsWith("zh")
+      ? `扩展 ${pluginId} 已安全降级为只读隔离态`
+      : `Extension ${pluginId} degraded safely to isolated read-only mode`;
+    return (
+      <div
+        role="alert"
+        data-trusted-esm-fallback="diagnostic_card"
+        data-trusted-esm-plugin={pluginId}
+        data-fallback-reason={reason}
+        className="rounded-[var(--tone-radius-md)] border border-[var(--tone-warning-border,var(--tone-border))] bg-[var(--tone-warning-soft,var(--tone-bg-subtle))] px-3 py-2.5 text-[length:var(--tone-text-xs)] text-[var(--tone-warning-ink,var(--tone-ink-secondary))]"
+      >
+        <div className="font-medium">{degradedTitle}</div>
+        <div className="mt-0.5 opacity-80">{detail}</div>
+      </div>
+    );
+  }
+
   render() {
-    const { loadResult, pluginId, mountProps, hostFacade, fallback, className } = this.props;
-    if (this.state.hasError || !loadResult || loadResult.status !== "loaded") {
-      return fallback ?? null;
+    const {
+      loadResult,
+      pluginId,
+      signerTrust,
+      hostSdkRange,
+      mountProps,
+      hostFacade,
+      fallback,
+      className,
+    } = this.props;
+    const facade = hostFacade ?? getHostSDKFacade();
+
+    // Pre-mount signerTrust enforcement (only official / enterprise_fde may mount natively).
+    if (
+      signerTrust !== undefined &&
+      signerTrust !== "official" &&
+      signerTrust !== "enterprise_fde"
+    ) {
+      return this.renderDegradedFallback(
+        "unsigned_or_third_party",
+        `signerTrust=${signerTrust} is not permitted for trusted_esm`,
+      );
     }
 
-    const facade = hostFacade ?? getHostSDKFacade();
+    // Pre-mount hostSdkRange enforcement.
+    if (hostSdkRange && hostSdkRange.trim().length > 0) {
+      const compat = checkHostSdkCompatibility(facade.sdkVersion ?? HOST_SDK_VERSION, hostSdkRange);
+      if (!compat.compatible) {
+        return this.renderDegradedFallback(
+          "incompatible_host_sdk",
+          `Host SDK ${compat.hostVersion} does not satisfy ${hostSdkRange}`,
+        );
+      }
+    }
+
+    if (this.state.hasError) {
+      return this.renderDegradedFallback("runtime_error", "Isolated plugin runtime fault");
+    }
+    if (!loadResult || loadResult.status !== "loaded") {
+      if (loadResult && loadResult.status === "fallback") {
+        return this.renderDegradedFallback(loadResult.reason, loadResult.detail);
+      }
+      return fallback ?? null;
+    }
     const resolvedMountProps: TrustedEsmMountProps = {
       pluginId,
       ...mountProps,

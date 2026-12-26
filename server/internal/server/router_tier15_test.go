@@ -145,12 +145,49 @@ func TestServeIndexInjectsNonceImportMapBeforeModuleScriptAndStrictShellCSP(t *t
 		"assets/shell-sdk-bridge.js": &fstest.MapFile{Data: []byte("export {};")},
 		"assets/tone-ui-bridge.js":   &fstest.MapFile{Data: []byte("export {};")},
 	}
-	if out := string(injectTrustedESMImportMapForFS([]byte(html), "fsnonce", fullFS)); !strings.Contains(out, `<script type="importmap" nonce="fsnonce">`) {
-		t.Fatalf("fs.FS with both bridge assets must inject importmap, got:\n%s", out)
+	if out := string(injectTrustedESMImportMapForFS([]byte(html), "fsnonce", fullFS)); !strings.Contains(out, `<script type="importmap" nonce="fsnonce">`) || strings.Contains(out, `"@fdbase/tone-ui/ai"`) {
+		t.Fatalf("fs.FS with 2 bridge assets must inject base importmap without 404 @fdbase/tone-ui/ai, got:\n%s", out)
 	}
+	// 5. Three-bridge fs.FS (including assets/tone-ui-ai-bridge.js) auto-injects @fdbase/tone-ui/ai with matching CSP nonce.
+	threeBridgeFS := fstest.MapFS{
+		"assets/shell-sdk-bridge.js":  &fstest.MapFile{Data: []byte("export {};")},
+		"assets/tone-ui-bridge.js":    &fstest.MapFile{Data: []byte("export {};")},
+		"assets/tone-ui-ai-bridge.js": &fstest.MapFile{Data: []byte("export {};")},
+	}
+	threeOut := string(injectTrustedESMImportMapForFS([]byte(html), "ainonce", threeBridgeFS))
+	if !strings.Contains(threeOut, `<script type="importmap" nonce="ainonce">`) {
+		t.Fatalf("3-bridge fs.FS missing nonce importmap tag:\n%s", threeOut)
+	}
+	if !strings.Contains(threeOut, `"@fdbase/tone-ui/ai":"/assets/tone-ui-ai-bridge.js"`) {
+		t.Fatalf("3-bridge fs.FS missing @fdbase/tone-ui/ai mapping:\n%s", threeOut)
+	}
+	if strings.Index(threeOut, `<script type="importmap"`) >= strings.Index(threeOut, `<script type="module"`) {
+		t.Fatalf("3-bridge importmap must appear before <script type=\"module\">:\n%s", threeOut)
+	}
+	// Disk-backed 3-bridge test via HTTP GET / verifies CSP nonce matches injected 3-bridge importmap.
+	_ = os.WriteFile(filepath.Join(distDir, "assets", "tone-ui-ai-bridge.js"), []byte("export {};"), 0o644)
+	rec3 := httptest.NewRecorder()
+	router.ServeHTTP(rec3, httptest.NewRequest(http.MethodGet, "/", nil))
+	if rec3.Code != http.StatusOK {
+		t.Fatalf("GET / (3-bridge) status = %d, want 200", rec3.Code)
+	}
+	csp3 := rec3.Header().Get("Content-Security-Policy")
+	nonceMatch3 := regexp.MustCompile(`'nonce-([A-Za-z0-9+/=_-]+)'`).FindStringSubmatch(csp3)
+	if len(nonceMatch3) != 2 || nonceMatch3[1] == "" {
+		t.Fatalf("expected CSP nonce in 3-bridge response, got %q", csp3)
+	}
+	body3 := rec3.Body.String()
+	if !strings.Contains(body3, `<script type="importmap" nonce="`+nonceMatch3[1]+`">`) ||
+		!strings.Contains(body3, `"@fdbase/tone-ui/ai":"/assets/tone-ui-ai-bridge.js"`) {
+		t.Fatalf("GET / (3-bridge) missing nonce-aligned @fdbase/tone-ui/ai importmap:\n%s", body3)
+	}
+
 	t.Setenv(TrustedESMImportMapEnvVar, "0")
 	if out := string(injectTrustedESMImportMapForFS([]byte(html), "fsnonce", fullFS)); strings.Contains(out, `type="importmap"`) {
 		t.Fatalf("FDBASE_TRUSTED_ESM_IMPORTMAP=0 must explicitly disable importmap injection")
+	}
+	if out := string(injectTrustedESMImportMapForFS([]byte(html), "ainonce", threeBridgeFS)); strings.Contains(out, `type="importmap"`) {
+		t.Fatalf("FDBASE_TRUSTED_ESM_IMPORTMAP=0 must explicitly disable 3-bridge importmap injection")
 	}
 }
 

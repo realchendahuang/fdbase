@@ -211,8 +211,11 @@ func TestTrustedESMAdmission_HostSDKRangeIncompatibleReturnsStructuredError(t *t
 }
 
 func TestThirdPartyPluginsLockedToToneIRAndSandboxedIframePassWithoutOfficialKey(t *testing.T) {
+	if manifest.DefaultHostSDKVersion != "1.2.0" {
+		t.Fatalf("DefaultHostSDKVersion = %q, want 1.2.0", manifest.DefaultHostSDKVersion)
+	}
 	m, err := manifest.ValidateManifestV2Bytes([]byte(sampleThirdPartyToneIRManifestJSON), manifest.TrustedESMAdmissionOptions{
-		HostSDKVersion: "1.1.0",
+		HostSDKVersion: manifest.DefaultHostSDKVersion,
 	})
 	if err != nil {
 		t.Fatalf("expected third-party tone_ir/sandboxed_iframe plugin to pass without official signature, got %v", err)

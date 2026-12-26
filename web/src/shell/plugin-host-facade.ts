@@ -11,17 +11,37 @@ import {
 } from "react";
 
 import {
+  type HubActiveViewContext,
+  type HubContextProviderDescriptor,
+  getActiveHubViewContext,
+  registerHubContextProvider,
+} from "./context/hub-context-registry.ts";
+import {
   IFRAME_SANDBOX_ATTR,
   isSafeFdbNavigateUri,
   validateIframeEntryUrl,
 } from "./iframe-security.ts";
 import { STANDARD_UI_SLOTS, shellPluginRegistry } from "./plugin-registry.ts";
+import {
+  type HostSDKEventStreamFrame,
+  type HostSDKEventStreamHandle,
+  type HostSDKOpenEventStreamOptions,
+  openHostEventStream,
+} from "./sse-event-stream.ts";
+
+export type {
+  HostSDKEventStreamFrame,
+  HostSDKEventStreamHandle,
+  HostSDKOpenEventStreamOptions,
+  HubActiveViewContext,
+  HubContextProviderDescriptor,
+};
 
 /**
  * Fixed Host Shell SDK SemVer contract shared with official Tier 1.5 Trusted ESM plugins
  * via the nonce-protected `<script type="importmap">` bridge.
  */
-export const HOST_SDK_VERSION = "1.1.0" as const;
+export const HOST_SDK_VERSION = "1.2.0" as const;
 
 /**
  * Frozen inventory of guaranteed exported symbol paths on the Host SDK Facade.
@@ -50,8 +70,11 @@ export const HOST_SDK_EXPORT_SYMBOLS = Object.freeze([
   "api.get",
   "api.post",
   "api.requestJson",
+  "api.openEventStream",
   "context.getSnapshot",
   "context.subscribe",
+  "context.getActiveViewContext",
+  "context.registerProvider",
   "events.subscribe",
   "events.emit",
   "approvals.listPending",
@@ -104,6 +127,10 @@ export interface HostSDKApiSurface {
     sameOriginApiPath: string,
     options?: HostSDKApiRequestOptions,
   ) => Promise<T>;
+  readonly openEventStream: (
+    sameOriginApiPath: string,
+    options: HostSDKOpenEventStreamOptions,
+  ) => HostSDKEventStreamHandle;
 }
 
 export interface HostSDKContextSnapshot {
@@ -115,6 +142,8 @@ export interface HostSDKContextSnapshot {
 export interface HostSDKContextSurface {
   readonly getSnapshot: () => HostSDKContextSnapshot;
   readonly subscribe: (listener: () => void) => () => void;
+  readonly getActiveViewContext: () => HubActiveViewContext | null;
+  readonly registerProvider: (descriptor: HubContextProviderDescriptor) => () => void;
 }
 
 export interface HostSDKEventsSurface {
@@ -228,7 +257,7 @@ async function hostApiRequest<T = unknown>(
   return (await res.text()) as T;
 }
 
-function validateHostSDKApiPath(rawPath: string): string {
+export function validateHostSDKApiPath(rawPath: string): string {
   if (typeof rawPath !== "string") {
     throw new Error("[FDBase Shell SDK] API path must be a string.");
   }
@@ -438,6 +467,13 @@ const HOST_SDK_FACADE_SINGLETON: HostSDKFacade = Object.freeze({
         body: body === undefined ? undefined : JSON.stringify(body),
       }),
     requestJson: hostSdkRequestJson,
+    openEventStream: (
+      sameOriginApiPath: string,
+      options: HostSDKOpenEventStreamOptions,
+    ): HostSDKEventStreamHandle => {
+      const safePath = validateHostSDKApiPath(sameOriginApiPath);
+      return openHostEventStream(safePath, options);
+    },
   }),
   context: Object.freeze({
     getSnapshot: () => currentContextSnapshot,
@@ -447,6 +483,9 @@ const HOST_SDK_FACADE_SINGLETON: HostSDKFacade = Object.freeze({
         contextListeners.delete(listener);
       };
     },
+    getActiveViewContext: () => getActiveHubViewContext(),
+    registerProvider: (descriptor: HubContextProviderDescriptor) =>
+      registerHubContextProvider(descriptor),
   }),
   events: Object.freeze({
     subscribe: subscribeHostEvent,

@@ -7,6 +7,7 @@ import {
   RefreshCw,
   Search,
   Server,
+  Sparkles,
 } from "lucide-react";
 import { Suspense, lazy } from "react";
 
@@ -54,6 +55,8 @@ export interface ShellHeaderProps {
   onToggleSidebarCollapsed: () => void;
   onDismissApiError: () => void;
   onRetryWorkspace: () => void;
+  copilotOpen?: boolean;
+  onToggleCopilot?: () => void;
   onOpenVersionSettings: () => void;
   onDeferSecurityBanner: () => void;
 }
@@ -79,6 +82,8 @@ export function ShellHeader({
   showL2SecurityBanner,
   updateStatus,
   deferringSecurityBanner,
+  copilotOpen = false,
+  onToggleCopilot,
   onOpenMobileNav,
   onOpenPalette,
   onToggleSidebarCollapsed,
@@ -261,6 +266,25 @@ export function ShellHeader({
             </span>
             <ToneKbd>{isApplePlatform ? "⌘K" : "Ctrl+K"}</ToneKbd>
           </ToneButton>
+          {onToggleCopilot && (
+            <ToneButton
+              variant={copilotOpen ? "primary" : "secondary"}
+              size="sm"
+              onClick={onToggleCopilot}
+              aria-pressed={copilotOpen}
+              aria-label={toneLocale.startsWith("zh") ? "副驾助手" : "Copilot"}
+              data-slot="shell-copilot-trigger"
+              className="tone-pressable gap-1.5 px-2.5 font-normal"
+            >
+              <Sparkles
+                className="h-3.5 w-3.5 shrink-0"
+                strokeWidth={TONE_ICON_STROKE}
+                absoluteStrokeWidth
+              />
+              <span>{toneLocale.startsWith("zh") ? "副驾" : "Copilot"}</span>
+              <ToneKbd>{isApplePlatform ? "⌘J" : "Ctrl+J"}</ToneKbd>
+            </ToneButton>
+          )}
         </div>
       </header>
 

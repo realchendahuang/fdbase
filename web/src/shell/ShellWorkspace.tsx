@@ -29,6 +29,11 @@ import type { ColorModePreference } from "@/lib/theme";
 import { toneCn } from "@/lib/tone-cn";
 import { ensureBuiltinShellPlugins, resolveSlotLabel } from "@/shell/builtin-plugins";
 import {
+  resolveNativeViewKind,
+  useRegisterHubViewContext,
+} from "@/shell/context/native-view-providers";
+import { useCopilotShortcut } from "@/shell/copilot/useCopilotShortcut";
+import {
   type ShellNavBadgeContext,
   type ShellViewRenderContext,
   resolveActiveRemoteSlot,
@@ -71,6 +76,9 @@ const CreateSpaceDialog = lazy(() =>
 );
 const LazyToneSheet = lazy(() =>
   import("@/components/ui/sheet").then((m) => ({ default: m.ToneSheet })),
+);
+const LazyCopilotDrawer = lazy(() =>
+  import("@/components/copilot/CopilotDrawer").then((m) => ({ default: m.CopilotDrawer })),
 );
 
 export interface ShellWorkspaceProps {
@@ -259,6 +267,12 @@ function ShellWorkspaceInner(props: ShellWorkspaceProps) {
         group: generalGroup,
       },
       {
+        id: "global-copilot-drawer",
+        keys: "mod+j",
+        label: locale.startsWith("zh") ? "切换副驾助手" : "Toggle Copilot Drawer",
+        group: generalGroup,
+      },
+      {
         id: "tone-sheet-toggle",
         keys: "shift+?",
         label: t("shortcuts.openSheet"),
@@ -329,7 +343,7 @@ function ShellWorkspaceInner(props: ShellWorkspaceProps) {
       );
     }
     return items;
-  }, [shellCapabilities, t]);
+  }, [locale, shellCapabilities, t]);
 
   const spaceSwitchMenuItems = useMemo<ReadonlyArray<ToneDropdownMenuItem>>(
     () => [
@@ -575,6 +589,22 @@ function ShellWorkspaceInner(props: ShellWorkspaceProps) {
       ? "mx-auto flex min-h-0 flex-1 w-full max-w-[1760px] flex-col"
       : "mx-auto w-full max-w-[1760px]";
 
+  const copilot = useCopilotShortcut();
+  const nativeViewKind = resolveNativeViewKind(effectiveNav);
+  const nativeViewContext = useMemo(
+    () =>
+      nativeViewKind
+        ? {
+            viewKind: nativeViewKind,
+            spaceSlug: selectedSpaceSlug || "default",
+            resourceId: routeTargetId,
+            title: headerTitle,
+          }
+        : null,
+    [headerTitle, nativeViewKind, routeTargetId, selectedSpaceSlug],
+  );
+  useRegisterHubViewContext("native.active-view", nativeViewContext);
+
   const [feedbackOpen, setFeedbackOpen] = useState(false);
 
   useEffect(() => {
@@ -688,6 +718,8 @@ function ShellWorkspaceInner(props: ShellWorkspaceProps) {
           showL2SecurityBanner={showL2SecurityBanner}
           updateStatus={updateStatus}
           deferringSecurityBanner={deferringSecurityBanner}
+          copilotOpen={copilot.open}
+          onToggleCopilot={copilot.toggleDrawer}
           onOpenMobileNav={handleOpenMobileNav}
           onOpenPalette={onOpenPalette}
           onToggleSidebarCollapsed={onToggleSidebarCollapsed}
@@ -840,6 +872,20 @@ function ShellWorkspaceInner(props: ShellWorkspaceProps) {
         currentUserId={auth?.user?.id}
         onNavigateUri={onNavigateUri}
       />
+      {copilot.mounted && (
+        <Suspense fallback={null}>
+          <LazyCopilotDrawer
+            open={copilot.open}
+            activeNav={effectiveNav}
+            spaceSlug={selectedSpaceSlug || "default"}
+            routeTargetId={routeTargetId}
+            routeTitle={headerTitle}
+            locale={toneLocale}
+            onClose={copilot.closeDrawer}
+            onNavigateUri={onNavigateUri}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }

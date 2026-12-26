@@ -9,7 +9,7 @@ import type { TablePluginSlotRegistry } from "../../components/tables/table-plug
  * to the frozen `globalThis.__FDBASE_HOST_SDK__` singleton installed by `main.tsx`, ensuring
  * zero React duplication and zero main bundle inflation.
  */
-export const HOST_SDK_VERSION = "1.1.0" as const;
+export const HOST_SDK_VERSION = "1.2.0" as const;
 export const HOST_SDK_GLOBAL_KEY = "__FDBASE_HOST_SDK__" as const;
 export const HOST_TABLE_SLOTS_GLOBAL_KEY = "__FDBASE_TABLE_SLOTS__" as const;
 
@@ -145,11 +145,16 @@ export const api = Object.freeze({
   requestJson: <T = unknown>(
     ...args: Parameters<HostSDKFacade["api"]["requestJson"]>
   ): Promise<T> => getHostSDK().api.requestJson<T>(...args),
+  openEventStream: (...args: Parameters<HostSDKFacade["api"]["openEventStream"]>) =>
+    getHostSDK().api.openEventStream(...args),
 });
 
 export const context = Object.freeze({
   getSnapshot: () => getHostSDK().context.getSnapshot(),
   subscribe: (listener: () => void) => getHostSDK().context.subscribe(listener),
+  getActiveViewContext: () => getHostSDK().context.getActiveViewContext(),
+  registerProvider: (...args: Parameters<HostSDKFacade["context"]["registerProvider"]>) =>
+    getHostSDK().context.registerProvider(...args),
 });
 
 export const events = Object.freeze({
