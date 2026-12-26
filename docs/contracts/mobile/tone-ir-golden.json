@@ -571,6 +571,147 @@
           ]
         }
       }
+    },
+    {
+      "name": "clarify_form",
+      "description": "L1 Tone IR v2 mobile native fallback card for /clarify structured clarification prompts (single-select, multi-select, recommended badge, and free-text supplement).",
+      "expectedValid": true,
+      "coveredBlockTypes": ["FormBlock"],
+      "doc": {
+        "schema_version": "tone.blocks/v2",
+        "title": "确认本次执行偏好",
+        "description": "移动端原生直答 /clarify 澄清表单，提交后跨端 < 200ms 同步消卡。",
+        "root": {
+          "id": "clarify_form_root",
+          "type": "FormBlock",
+          "title": "请选择本次调价覆盖范围",
+          "props": {
+            "card_variant": "clarify_form",
+            "question_id": "q_clarify_01",
+            "run_id": "run_01JGOLDEN000000000000001",
+            "questions": [
+              {
+                "id": "scope",
+                "field_key": "fld_clarify_scope",
+                "kind": "single_select",
+                "required": true,
+                "prompt": "应用折扣范围",
+                "options": [
+                  {
+                    "id": "eu_vip",
+                    "label": "仅欧盟 VIP 客户",
+                    "recommended": true,
+                    "badge": "推荐",
+                    "description": "影响 12 笔订单，毛利率维持 >= 22%"
+                  },
+                  {
+                    "id": "eu_all",
+                    "label": "全部欧盟待发订单",
+                    "recommended": false,
+                    "description": "影响 47 笔订单，需 VP 二次审批"
+                  }
+                ]
+              },
+              {
+                "id": "channels",
+                "field_key": "fld_notify_channels",
+                "kind": "multi_select",
+                "required": false,
+                "prompt": "同步通知渠道",
+                "options": [
+                  { "id": "hub_chat", "label": "工作区会话", "recommended": true },
+                  { "id": "finance_audit", "label": "财务审计流", "recommended": false }
+                ]
+              },
+              {
+                "id": "supplement",
+                "field_key": "fld_clarify_note",
+                "kind": "free_text",
+                "required": false,
+                "prompt": "补充说明（可选）",
+                "placeholder": "例如：仅适用于 Q4 续约客户"
+              }
+            ]
+          },
+          "action_submit": {
+            "target": "/api/v1/ext/routes/workspace-hub-chat/clarify/q_clarify_01",
+            "method": "POST",
+            "payload_fields": ["fld_clarify_scope", "fld_notify_channels", "fld_clarify_note"],
+            "requires_hitl": false
+          }
+        }
+      }
+    },
+    {
+      "name": "ontology_impact_card",
+      "description": "L1 Tone IR v2 mobile native fallback card for zero-DB-write Ontology What-If Before->After redacted impact diff paired with HITL approval action.",
+      "expectedValid": true,
+      "coveredBlockTypes": ["AppPage", "DiffReviewBlock", "ApprovalActionCard"],
+      "doc": {
+        "schema_version": "tone.blocks/v2",
+        "title": "Ontology What-If 影响推演审批卡",
+        "description": "零写库 ScenarioOverlay 推演的字段级脱敏 Before -> After 影响预览与 HITL 签批。",
+        "root": {
+          "id": "ontology_impact_card_root",
+          "type": "AppPage",
+          "title": "审批前影响推演（12 笔订单）",
+          "props": {
+            "card_variant": "ontology_impact_card",
+            "approval_id": "apr_01JGOLDEN000000000000009",
+            "affected_objects": 12,
+            "duration_micros": 1420,
+            "redacted": true
+          },
+          "children": [
+            {
+              "id": "ontology_what_if_diff",
+              "type": "DiffReviewBlock",
+              "title": "字段级 Before -> After 推演（已脱敏）",
+              "data_query": {
+                "source": "ontology://foreign_trade/order",
+                "method": "GET",
+                "field_keys": ["fld_discount_pct", "fld_net_margin_pct", "fld_customer_tax_id"]
+              },
+              "items": [
+                {
+                  "field_key": "fld_discount_pct",
+                  "label": "折扣率",
+                  "before": "8.0%",
+                  "after": "12.5%"
+                },
+                {
+                  "field_key": "fld_net_margin_pct",
+                  "label": "预计净毛利率",
+                  "before": "26.4%",
+                  "after": "22.1%"
+                },
+                {
+                  "field_key": "fld_customer_tax_id",
+                  "label": "客户税号（PSP 脱敏）",
+                  "before": "DE***890",
+                  "after": "DE***890"
+                }
+              ]
+            },
+            {
+              "id": "ontology_what_if_approval",
+              "type": "ApprovalActionCard",
+              "title": "确认批准特批折扣",
+              "riskLevel": "high",
+              "action": {
+                "action_uri": "action://foreign_trade/approve_discount"
+              },
+              "action_submit": {
+                "target": "action://foreign_trade/approve_discount",
+                "method": "POST",
+                "confirm_message": "批准后将对 12 笔欧盟 VIP 订单生效并写入审计日志。",
+                "payload_fields": ["fld_discount_pct"],
+                "requires_hitl": true
+              }
+            }
+          ]
+        }
+      }
     }
   ],
   "ui_manifest_mobile_degradation_cases": [

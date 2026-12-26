@@ -104,3 +104,37 @@ Requirements:
   - Hide the Approvals navigation tab when `org.mode == "opc"` and `pending_approvals_count == 0`; surface it automatically when `pending_approvals_count > 0` or upon upgrading to `enterprise`.
   - Default workspace space converges via host `DefaultSpaceResolver` (`default_space_slug` in `GET /api/v1/spaces` preferring `personal-<username>` in `opc` mode while preserving full `/api/v1/spaces/org-all` route compatibility).
   - Dynamically render installed external plugin entries from `ui_manifest.slots` (`nav.workspace` / `view.route`) so newly installed or removed plugins appear/disappear on manifest refresh without an app release.
+
+---
+
+## 8. L2 Agent Streaming, Mid-Flight Steer & Clarify Protocol (`ADR-0017`)
+
+All four client platforms (Web, Desktop, iOS, Android) share the same L2 Agent Run wire protocol verified by [`agent-stream-wire-golden.json`](agent-stream-wire-golden.json) and the same client reconciliation state machine verified by [`thread-state-ledger-golden.json`](thread-state-ledger-golden.json):
+
+### 8.1 Endpoints & Wire Envelopes
+
+| Endpoint | Method | Purpose & Mobile Degradation Contract |
+| :--- | :---: | :--- |
+| `/api/v1/agent/runs/{run_id}/events` | `GET` (SSE) | Streams `AgentStreamEnvelope` (`seq`, `run_id`, `type`, `reason?`, `timestamp`, `payload?`, `truncated?`). Supports `Last-Event-ID` reconnect catch-up. On ring eviction (`buffer.gap`, `seq: 0`), clients MUST re-fetch the thread/run snapshot (`run.snapshot`) and reconcile through `ThreadStateLedger` without dropping live messages. Payloads `> 32 KiB` are offloaded to `BlobStore` CAS and arrive with `truncated: true`. |
+| `/api/v1/agent/runs/{run_id}/steer` | `POST` | Server-authoritative mid-flight steering (`mode`: `"interrupt" \| "append" \| "promote_subagent"`), deduplicated by `client_send_key`. In Phase C (`waiting_approval`), the host cancels pending HITL approvals with audit reason `"cancelled_by_steer"` (never auto-approving). In Phase D (terminal), returns `HTTP 409`. On legacy `404`, mobile gracefully falls back to normal message send. |
+| `/api/v1/agent/runs/{run_id}/clarify/{question_id}` | `POST` | Submits initiator-only structured answers (`answers` map) to a pending `clarify.requested` prompt. Emits `clarify.answered` over SSE so all connected clients dismiss the card in `< 200 ms`. Non-initiators receive `HTTP 403`. |
+
+### 8.2 Cross-Platform `ThreadStateLedger` & Tone IR v2 Mobile Cards
+
+- **Ledger Invariants (`L-01` ~ `L-12`)**: Verified via [`thread-state-ledger-golden.json`](thread-state-ledger-golden.json):
+  - `decideSnapshotApplication` 8-row truth table (`reconcile` / `block` / `cache-metadata`);
+  - `LEDGER_MAX_ENTRIES = 1000` bounded FIFO maps, `VANISH_GUARD_WINDOW_MS = 600000`, `PENDING_REPLACEMENT_TTL_MS = 300000`;
+  - `SendKey` identity stability across `optimistic-*`, `local_user_*`, `outbox_*` → server-assigned `msg-*`;
+  - 4-tuple tool part key `buildToolPartKey = "${runId}:${messageId}:${partIndex}:${toolCallId}"` preventing cross-turn `call_0` collisions;
+  - `reason: "reset"` on `run.terminal` / generating transitions MUST suppress all turn-completion side effects (sound, scroll, fold, badge).
+- **Tone IR v2 (`tone.blocks/v2`) Mobile Native Fallback Cards**: Verified via [`tone-ir-golden.json`](tone-ir-golden.json):
+  - `clarify_form` (`FormBlock` + `action_submit`): native single-select / multi-select / recommended badge / free-text supplement card for `/clarify`.
+  - `ontology_impact_card` (`AppPage` → `DiffReviewBlock` + `ApprovalActionCard` + `data_query`/`action_submit`): zero-DB-write What-If Before→After PSP-redacted diff card for HITL approval.
+- **3-Tier `mobileFallback` Degradation Matrix**:
+  - `tone_ir` / `tone_ir_compact` → render native L1/v2 Tone IR (`clarify_form`, `ontology_impact_card`, or plugin `tone_ir_endpoint`);
+  - `summary_card` / `link` → render calm native summary card with safe Web Shell handoff when offline or desktop-only;
+  - `hidden` (alias `hide`) → omit slot cleanly on mobile.
+
+### 8.3 Downstream `upstream-lock.json` Synchronization
+
+Downstream `fdbase/ios` and `fdbase/android` repositories mirror all five JSON files listed in [`README.md`](README.md) under `contracts/` and pin the exact `fdbase/fdbase` `main` commit SHA and `sha256` digest per file in `contracts/upstream-lock.json`. Any contract update in `fdbase/fdbase` MUST pass both Go (`server/internal/ext/contracts/agent_stream_golden_test.go`) and Web (`web/src/__tests__/thread-state-ledger-golden.test.ts`) Golden gates before mobile lockfiles are bumped.
