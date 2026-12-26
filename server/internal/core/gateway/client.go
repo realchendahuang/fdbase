@@ -26,83 +26,27 @@ const (
 	maxClientEmbeddingRespSize = 32 << 20
 )
 
-// ChatMessage represents a single turn in a multi-turn LLM conversation.
-type ChatMessage struct {
-	Role             string         `json:"role"` // system | user | assistant | tool
-	Content          string         `json:"content,omitempty"`
-	ReasoningContent string         `json:"reasoning_content,omitempty"`
-	Name             string         `json:"name,omitempty"`
-	ToolCallID       string         `json:"tool_call_id,omitempty"`
-	ToolCalls        []ChatToolCall `json:"tool_calls,omitempty"`
-}
-
-// ChatToolDef describes a callable tool exposed to the LLM.
-type ChatToolDef struct {
-	Name        string          `json:"name"`
-	Description string          `json:"description"`
-	Parameters  json.RawMessage `json:"parameters,omitempty"`
-}
-
 // ChatRequest configures a direct control-plane chat completion call via the Model Gateway.
 type ChatRequest struct {
-	OrgID          string
-	SpaceID        string
-	UserID         string
-	ConversationID string
-	RunID          string
-	ModelAlias     string
-	Messages       []ChatMessage
-	Tools          []ChatToolDef
-	MaxTokens      int
-	Temperature    *float64
-	JSONMode       bool
-	Source         string
-	Stream         bool
+	OrgID            string
+	SpaceID          string
+	UserID           string
+	ConversationID   string
+	RunID            string
+	ModelAlias       string
+	Messages         []ChatMessage
+	Tools            []ChatToolDef
+	MaxTokens        int
+	Temperature      *float64
+	JSONMode         bool
+	Source           string
+	Stream           bool
+	ReasoningEffort  string // none | minimal | low | medium | high | xhigh | max | adaptive
+	DisableThinking  bool   // forces reasoning/thinking off for internal aux calls
+	CacheBreakpoints []int  // optional message indices for provider prompt cache hints
 }
 
-// ChatDelta carries incremental streamed tokens from an upstream LLM.
-type ChatDelta struct {
-	ThinkingDelta string
-	TextDelta     string
-}
 
-// ChatUsage summarizes token accounting and estimated cost for an LLM call.
-type ChatUsage struct {
-	PromptTokens       int    `json:"prompt_tokens"`
-	CompletionTokens   int    `json:"completion_tokens"`
-	CachedTokens       int    `json:"cached_tokens,omitempty"`
-	TotalTokens        int    `json:"total_tokens"`
-	EstimatedCostCents int64  `json:"estimated_cost_cents,omitempty"`
-	Model              string `json:"model,omitempty"`
-	ProviderSlug       string `json:"provider_slug,omitempty"`
-}
-
-// ChatResponse is the assembled terminal output of a chat completion call.
-type ChatResponse struct {
-	Content          string
-	ReasoningContent string
-	ToolCalls        []ChatToolCall
-	FinishReason     string
-	Usage            ChatUsage
-}
-
-// EmbedRequest configures a batch text embedding call through the Model Gateway.
-type EmbedRequest struct {
-	OrgID      string
-	SpaceID    string
-	UserID     string
-	ModelAlias string
-	Texts      []string
-	Dimensions int
-}
-
-// EmbedResponse returns normalized float32 embedding vectors ordered identically to EmbedRequest.Texts.
-type EmbedResponse struct {
-	Embeddings [][]float32
-	Model      string
-	Dim        int
-	Usage      ChatUsage
-}
 
 // ClientConfig configures SSRF network boundaries and governance policies for the direct control-plane Gateway Client.
 type ClientConfig struct {
@@ -307,14 +251,17 @@ func (c *Client) StreamChatCompletion(ctx context.Context, req ChatRequest, onDe
 		textRestorer = newStreamingPIIRestorer(restoreMap)
 		thinkRestorer = newStreamingPIIRestorer(restoreMap)
 		wrappedOnDelta = func(d ChatDelta) {
-			out := ChatDelta{}
+			out := ChatDelta{
+				ToolInputDelta: d.ToolInputDelta,
+				IsKeepalive:    d.IsKeepalive,
+			}
 			if d.TextDelta != "" {
 				out.TextDelta = textRestorer.WriteString(d.TextDelta)
 			}
 			if d.ThinkingDelta != "" {
 				out.ThinkingDelta = thinkRestorer.WriteString(d.ThinkingDelta)
 			}
-			if out.TextDelta != "" || out.ThinkingDelta != "" {
+			if out.TextDelta != "" || out.ThinkingDelta != "" || out.ToolInputDelta != "" || out.IsKeepalive {
 				onDelta(out)
 			}
 		}
@@ -549,8 +496,9 @@ func (c *Client) doOpenAIChat(
 	stream bool,
 	onDelta func(ChatDelta),
 ) (ChatResponse, UsageMetrics, bool, error) {
-	messages := make([]any, 0, len(req.Messages))
-	for _, m := range req.Messages {
+	dedupedMsgs := DedupeToolCallIDs(req.Messages)
+	messages := make([]any, 0, len(dedupedMsgs))
+	for _, m := range dedupedMsgs {
 		entry := map[string]any{
 			"role": m.Role,
 		}
@@ -609,6 +557,8 @@ func (c *Client) doOpenAIChat(
 		payload["tool_choice"] = "auto"
 	}
 
+	applyReasoningEffortToOpenAIPayload(payload, resolved.UpstreamModel, req.ReasoningEffort, req.DisableThinking, req.Source)
+
 	// Single-pass rewrite directly on payload map before marshaling once.
 	if resolved.Provider.GatewayRewriteProfile != "" {
 		rewriteProfileMap(resolved.Provider.GatewayRewriteProfile, payload, RewriteOptions{})
@@ -635,7 +585,11 @@ func (c *Client) doOpenAIChat(
 	defer httpResp.Body.Close()
 
 	ct := strings.ToLower(httpResp.Header.Get("Content-Type"))
-	if !stream || (strings.Contains(ct, "application/json") && !strings.Contains(ct, "text/event-stream")) {
+	if strings.Contains(ct, "text/event-stream") {
+		resp, m, pErr := FoldSSEToChatResponse(ctx, ProtocolOpenAI, httpResp.Body, onDelta)
+		return resp, m, true, pErr
+	}
+	if !stream || strings.Contains(ct, "application/json") {
 		resp, m, pErr := parseOpenAINonStreamResponse(httpResp.Body, onDelta)
 		return resp, m, true, pErr
 	}
@@ -647,6 +601,9 @@ func parseOpenAINonStreamResponse(r io.Reader, onDelta func(ChatDelta)) (ChatRes
 	raw, err := io.ReadAll(io.LimitReader(r, maxJSONUsageCaptureBytes))
 	if err != nil {
 		return ChatResponse{}, UsageMetrics{}, fmt.Errorf("gateway: read openai response: %w", err)
+	}
+	if looksLikeSSEBody(raw) {
+		return FoldSSEToChatResponse(context.Background(), ProtocolOpenAI, bytes.NewReader(raw), onDelta)
 	}
 	var parsed struct {
 		Choices []struct {
@@ -706,6 +663,11 @@ func parseOpenAIStreamResponse(ctx context.Context, r io.Reader, onDelta func(Ch
 		args strings.Builder
 	}
 	toolCallMap := make(map[int]*partialTC)
+	if onDelta != nil {
+		r = newSSEKeepaliveSniffReader(r, func() {
+			onDelta(ChatDelta{IsKeepalive: true})
+		})
+	}
 
 	err := scanSSEEvents(ctx, r, func(_, data string) (bool, error) {
 		var chunk struct {
@@ -774,6 +736,9 @@ func parseOpenAIStreamResponse(ctx context.Context, r io.Reader, onDelta func(Ch
 				if tc.Function.Arguments != "" {
 					acc.args.WriteString(tc.Function.Arguments)
 					metrics.OutputBytes += len(tc.Function.Arguments)
+					if onDelta != nil {
+						onDelta(ChatDelta{ToolInputDelta: tc.Function.Arguments})
+					}
 				}
 			}
 		}
@@ -834,10 +799,11 @@ func (c *Client) doAnthropicChat(
 	stream bool,
 	onDelta func(ChatDelta),
 ) (ChatResponse, UsageMetrics, bool, error) {
+	dedupedMsgs := DedupeToolCallIDs(req.Messages)
 	var systemParts []string
-	anthroMsgs := make([]map[string]any, 0, len(req.Messages))
+	anthroMsgs := make([]map[string]any, 0, len(dedupedMsgs))
 
-	for _, m := range req.Messages {
+	for _, m := range dedupedMsgs {
 		switch m.Role {
 		case "system":
 			if strings.TrimSpace(m.Content) != "" {
@@ -937,6 +903,8 @@ func (c *Client) doAnthropicChat(
 		payload["tools"] = tools
 	}
 
+	applyReasoningEffortToAnthropicPayload(payload, resolved.UpstreamModel, req.ReasoningEffort, req.DisableThinking, maxTokens, req.Source)
+
 	bodyBytes, err := json.Marshal(payload)
 	if err != nil {
 		return ChatResponse{}, UsageMetrics{}, false, fmt.Errorf("gateway: marshal anthropic request: %w", err)
@@ -958,7 +926,11 @@ func (c *Client) doAnthropicChat(
 	defer httpResp.Body.Close()
 
 	ct := strings.ToLower(httpResp.Header.Get("Content-Type"))
-	if !stream || (strings.Contains(ct, "application/json") && !strings.Contains(ct, "text/event-stream")) {
+	if strings.Contains(ct, "text/event-stream") {
+		resp, m, pErr := FoldSSEToChatResponse(ctx, ProtocolAnthropic, httpResp.Body, onDelta)
+		return resp, m, true, pErr
+	}
+	if !stream || strings.Contains(ct, "application/json") {
 		resp, m, pErr := parseAnthropicNonStreamResponse(httpResp.Body, onDelta)
 		return resp, m, true, pErr
 	}
@@ -970,6 +942,9 @@ func parseAnthropicNonStreamResponse(r io.Reader, onDelta func(ChatDelta)) (Chat
 	raw, err := io.ReadAll(io.LimitReader(r, maxJSONUsageCaptureBytes))
 	if err != nil {
 		return ChatResponse{}, UsageMetrics{}, fmt.Errorf("gateway: read anthropic response: %w", err)
+	}
+	if looksLikeSSEBody(raw) {
+		return FoldSSEToChatResponse(context.Background(), ProtocolAnthropic, bytes.NewReader(raw), onDelta)
 	}
 	var parsed struct {
 		StopReason string `json:"stop_reason"`
@@ -1052,6 +1027,11 @@ func parseAnthropicStreamResponse(ctx context.Context, r io.Reader, onDelta func
 		args strings.Builder
 	}
 	blocks := make(map[int]*anthroBlock)
+	if onDelta != nil {
+		r = newSSEKeepaliveSniffReader(r, func() {
+			onDelta(ChatDelta{IsKeepalive: true})
+		})
+	}
 
 	err := scanSSEEvents(ctx, r, func(currentEvent, data string) (bool, error) {
 		var ev struct {
@@ -1126,6 +1106,9 @@ func parseAnthropicStreamResponse(ctx context.Context, r io.Reader, onDelta func
 				if blk := blocks[ev.Index]; blk != nil {
 					blk.args.WriteString(ev.Delta.PartialJSON)
 					metrics.OutputBytes += len(ev.Delta.PartialJSON)
+					if onDelta != nil && ev.Delta.PartialJSON != "" {
+						onDelta(ChatDelta{ToolInputDelta: ev.Delta.PartialJSON})
+					}
 				}
 			}
 		case "message_delta":
@@ -1246,16 +1229,7 @@ func (c *Client) resolveLocalReroute(ctx context.Context, orgID string) (*Resolv
 	}, nil
 }
 
-func estimateChatRequestBytes(msgs []ChatMessage) int {
-	total := 0
-	for _, m := range msgs {
-		total += len(m.Content) + len(m.ReasoningContent)
-		for _, tc := range m.ToolCalls {
-			total += len(tc.Function.Name) + len(tc.Function.Arguments)
-		}
-	}
-	return total
-}
+
 
 func applyPIIGuardToChatMessages(msgs []ChatMessage, mode string) ([]ChatMessage, map[string]string, bool, error) {
 	items := make([]any, len(msgs))
@@ -1400,11 +1374,6 @@ func pickEmbeddingModelFromProvider(p Provider) string {
 	return ""
 }
 
-func supportsDimensionsParam(model string) bool {
-	lm := strings.ToLower(strings.TrimSpace(model))
-	return strings.Contains(lm, "text-embedding-3") || strings.Contains(lm, "text-embedding-v3") || strings.Contains(lm, "text-embedding-v4")
-}
-
 func estimateCostCents(resolved *ResolvedModel, promptTokens, completionTokens, cachedTokens int) int64 {
 	if resolved == nil {
 		return 0
@@ -1414,25 +1383,4 @@ func estimateCostCents(resolved *ResolvedModel, promptTokens, completionTokens, 
 		float64(cachedTokens)*resolved.CachedInputPricePer1MCents +
 		float64(completionTokens)*resolved.OutputPricePer1MCents) / 1_000_000.0
 	return int64(math.Round(cost))
-}
-
-func formatUpstreamHTTPError(status int, body []byte) error {
-	trimmed := strings.TrimSpace(string(body))
-	var envelope struct {
-		Error struct {
-			Message string `json:"message"`
-			Type    string `json:"type"`
-			Code    any    `json:"code"`
-		} `json:"error"`
-	}
-	if json.Unmarshal(body, &envelope) == nil && strings.TrimSpace(envelope.Error.Message) != "" {
-		return fmt.Errorf("gateway: upstream HTTP %d: %s", status, strings.TrimSpace(envelope.Error.Message))
-	}
-	if len(trimmed) > 300 {
-		trimmed = trimmed[:300] + "..."
-	}
-	if trimmed == "" {
-		return fmt.Errorf("gateway: upstream HTTP %d", status)
-	}
-	return fmt.Errorf("gateway: upstream HTTP %d: %s", status, trimmed)
 }

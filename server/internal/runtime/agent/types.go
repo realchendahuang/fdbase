@@ -57,6 +57,8 @@ const (
 	RunEventToolEnd       = contracts.RunEventToolEnd
 	RunEventStatus        = contracts.RunEventStatus
 	StreamEventStatus     = contracts.StreamEventStatus
+	RunEventGuardTripped  = RunEventType("guard.tripped")
+	RunEventSteerFolded   = RunEventType("steer.folded")
 )
 
 // Sentinel errors shared with internal/ext/contracts and internal/modules/conversations.
